@@ -299,7 +299,7 @@ func TestEffectiveDisplayQuiet(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mode, tm, tool, _, _, _, _ := EffectiveDisplay(&tt.cfg, &tt.proj)
+			mode, tm, tool, _, _, _, _, _ := EffectiveDisplay(&tt.cfg, &tt.proj)
 			if mode != tt.wantMode {
 				t.Fatalf("Mode = %q, want %q", mode, tt.wantMode)
 			}
@@ -412,7 +412,7 @@ func TestEffectiveDisplay_ProjectOverride(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, tm, tool, thinkLen, toolMaxLen, _, _ := EffectiveDisplay(&tt.cfg, &tt.proj)
+			_, tm, tool, thinkLen, toolMaxLen, _, _, _ := EffectiveDisplay(&tt.cfg, &tt.proj)
 			if tm != tt.wantTM {
 				t.Errorf("ThinkingMessages = %v, want %v", tm, tt.wantTM)
 			}
@@ -476,6 +476,46 @@ func TestEffectiveHistoryMaxLen(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := EffectiveHistoryMaxLen(&tt.cfg, &tt.proj); got != tt.want {
 				t.Fatalf("EffectiveHistoryMaxLen() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEffectiveDisplayHideAgentFooter(t *testing.T) {
+	tru := true
+	fal := false
+
+	tests := []struct {
+		name string
+		cfg  Config
+		proj ProjectConfig
+		want bool
+	}{
+		{
+			name: "default false",
+			cfg:  Config{},
+			proj: ProjectConfig{},
+			want: false,
+		},
+		{
+			name: "global true",
+			cfg:  Config{Display: DisplayConfig{HideAgentFooter: &tru}},
+			proj: ProjectConfig{},
+			want: true,
+		},
+		{
+			name: "project overrides global",
+			cfg:  Config{Display: DisplayConfig{HideAgentFooter: &tru}},
+			proj: ProjectConfig{Display: &DisplayConfig{HideAgentFooter: &fal}},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, _, _, _, _, _, got := EffectiveDisplay(&tt.cfg, &tt.proj)
+			if got != tt.want {
+				t.Fatalf("hideAgentFooter = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -659,6 +699,77 @@ func TestLoad_MissingEnvPlaceholderBecomesEmptyString(t *testing.T) {
 	}
 	if _, ok := cfg.Projects[0].Agent.Options["retries"].(int64); !ok {
 		t.Fatalf("retries type = %T, want int64", cfg.Projects[0].Agent.Options["retries"])
+	}
+}
+
+func TestLoad_PreflightChecks(t *testing.T) {
+	configPath := writeConfigFixture(t, `
+[[preflight_checks]]
+event = "message.preflight"
+type = "http"
+url = "http://127.0.0.1:17860/api/cc-connect/preflight"
+timeout = 3
+on_error = "block"
+include_content = true
+
+[[projects]]
+name = "demo"
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/demo"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+token = "token"
+`)
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if len(cfg.PreflightChecks) != 1 {
+		t.Fatalf("PreflightChecks len = %d, want 1", len(cfg.PreflightChecks))
+	}
+	check := cfg.PreflightChecks[0]
+	if check.Event != "message.preflight" || check.Type != "http" || check.URL == "" {
+		t.Fatalf("unexpected preflight check: %+v", check)
+	}
+	if check.Timeout != 3 || check.OnError != "block" || !check.IncludeContent {
+		t.Fatalf("unexpected preflight options: %+v", check)
+	}
+}
+
+func TestLoad_PreflightChecksRejectInvalidOnError(t *testing.T) {
+	configPath := writeConfigFixture(t, `
+[[preflight_checks]]
+type = "http"
+url = "http://127.0.0.1:17860/api/cc-connect/preflight"
+on_error = "retry"
+
+[[projects]]
+name = "demo"
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/demo"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+token = "token"
+`)
+
+	_, err := Load(configPath)
+	if err == nil || !strings.Contains(err.Error(), `preflight_checks[0].on_error`) {
+		t.Fatalf("Load() error = %v, want invalid preflight on_error", err)
 	}
 }
 
@@ -1684,6 +1795,33 @@ func TestLoad_RejectsNegativeResetOnIdleMins(t *testing.T) {
 	}
 }
 
+func TestLoad_ParsesAgentSessionIdleTimeoutMins(t *testing.T) {
+	configPath := writeConfigFixture(t, projectWithAgentSessionIdleTimeoutFixture)
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.Projects[0].AgentSessionIdleTimeoutMins == nil {
+		t.Fatal("expected agent_session_idle_timeout_mins to be parsed")
+	}
+	if got := *cfg.Projects[0].AgentSessionIdleTimeoutMins; got != 45 {
+		t.Fatalf("agent_session_idle_timeout_mins = %d, want 45", got)
+	}
+}
+
+func TestLoad_RejectsNegativeAgentSessionIdleTimeoutMins(t *testing.T) {
+	configPath := writeConfigFixture(t, projectWithNegativeAgentSessionIdleTimeoutFixture)
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for negative agent_session_idle_timeout_mins")
+	}
+	if !strings.Contains(err.Error(), "agent_session_idle_timeout_mins") {
+		t.Fatalf("error = %q, want agent_session_idle_timeout_mins validation", err.Error())
+	}
+}
+
 func TestLoad_ParsesRunAsUser(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("run_as_user is only supported on Linux/macOS")
@@ -2099,6 +2237,42 @@ const projectWithNegativeResetOnIdleFixture = `
 [[projects]]
 name = "beta"
 reset_on_idle_mins = -1
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/beta"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+bot_token = "token_xxx"
+`
+
+const projectWithAgentSessionIdleTimeoutFixture = `
+[[projects]]
+name = "beta"
+agent_session_idle_timeout_mins = 45
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/beta"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+bot_token = "token_xxx"
+`
+
+const projectWithNegativeAgentSessionIdleTimeoutFixture = `
+[[projects]]
+name = "beta"
+agent_session_idle_timeout_mins = -1
 
 [projects.agent]
 type = "codex"
