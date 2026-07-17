@@ -311,3 +311,58 @@ func TestCompactProgressWriter_DoesNotTransformToolResults(t *testing.T) {
 		t.Fatalf("tool result text = %q, want raw %q", got, raw)
 	}
 }
+
+// Token-streamed thinking (e.g. Grok agent_thought_chunk) must coalesce into one
+// Reasoning line, not one card entry per word.
+func TestCompactProgressWriter_CoalescesConsecutiveThinking(t *testing.T) {
+	p := &stubCompactProgressPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "feishu"},
+		style:              "card",
+		supportPayload:     true,
+	}
+	w := newCompactProgressWriter(context.Background(), p, "ctx", "acp", LangEnglish, nil)
+
+	// Simulate token stream: first delta, then full snapshots, then another delta.
+	if !w.AppendEvent(ProgressEntryThinking, "The", "", "The") {
+		t.Fatal("first AppendEvent failed")
+	}
+	if !w.AppendEvent(ProgressEntryThinking, "The user", "", "The user") {
+		t.Fatal("second AppendEvent failed")
+	}
+	if !w.AppendEvent(ProgressEntryThinking, "The user wants", "", "The user wants") {
+		t.Fatal("third AppendEvent failed")
+	}
+	// A tool event should break the thinking segment.
+	if !w.AppendEvent(ProgressEntryToolUse, "pwd", "Bash", "Bash pwd") {
+		t.Fatal("tool AppendEvent failed")
+	}
+	// New thinking segment after tool.
+	if !w.AppendEvent(ProgressEntryThinking, "Next", "", "Next") {
+		t.Fatal("post-tool thinking AppendEvent failed")
+	}
+
+	starts := p.getPreviewStarts()
+	if len(starts) < 1 {
+		t.Fatal("expected preview start")
+	}
+	// Inspect latest content on writer
+	payload, ok := ParseProgressCardPayload(w.content)
+	if !ok {
+		t.Fatalf("ParseProgressCardPayload failed: %q", w.content)
+	}
+	var thinking []ProgressCardEntry
+	for _, it := range payload.Items {
+		if it.Kind == ProgressEntryThinking {
+			thinking = append(thinking, it)
+		}
+	}
+	if len(thinking) != 2 {
+		t.Fatalf("thinking entries = %d, want 2 (coalesced stream + post-tool); items=%+v", len(thinking), payload.Items)
+	}
+	if thinking[0].Text != "The user wants" {
+		t.Fatalf("first thinking = %q, want accumulated snapshot", thinking[0].Text)
+	}
+	if thinking[1].Text != "Next" {
+		t.Fatalf("second thinking = %q, want Next", thinking[1].Text)
+	}
+}
