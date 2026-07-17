@@ -2220,34 +2220,35 @@ func extractPostPlainText(content string) string {
 }
 
 // interactiveCardPlaceholder is returned when card JSON cannot be parsed into
-// readable text. resolveInteractiveCardText treats this as "unusable" and may
-// re-fetch via raw_card_content.
+// readable text.
 const interactiveCardPlaceholder = "[interactive card]"
 
 // resolveInteractiveCardText is the single call-site entry for turning a Feishu
 // interactive card into agent-readable text.
 //
-//   - Prefer parsing eventContent / already-fetched body content locally.
-//   - When local parse is empty or only yields the placeholder, and messageID
-//     is set, re-fetch with card_msg_content_type=raw_card_content (event bodies
-//     and default Get responses are often simplified).
+// Strategy: when messageID is available, always load raw_card_content first.
+// Event bodies and default Get responses are simplified (often just title +
+// "请升级至最新版本客户端，以查看内容") and hide @mentions, multi-images, and
+// real markdown. Skip the re-fetch only when eventContent is already a
+// raw_card wrapper ({"json_card":...}), e.g. quote-chain content that was
+// fetched with raw_card_content.
 //
 // Parse-quality upgrades should go into extractInteractiveCardText (and its
 // helpers). Callers (main inbound path, quote chain, merge_forward) must use
 // this function so they stay consistent.
 func (p *Platform) resolveInteractiveCardText(messageID, eventContent string) string {
-	if text := extractInteractiveCardText(eventContent); interactiveCardTextUseful(text) {
-		return text
+	// Prefer full raw card whenever we can fetch by id.
+	if messageID != "" && !isRawCardContent(eventContent) {
+		if raw := p.fetchInteractiveCardRawContent(messageID); raw != "" {
+			if text := extractInteractiveCardText(raw); interactiveCardTextUseful(text) {
+				return text
+			}
+			// Raw returned but unusable — fall through to event body.
+			slog.Debug(p.tag()+": raw interactive card parse unusable, falling back to event content",
+				"message_id", messageID)
+		}
 	}
-	if messageID == "" {
-		return strings.TrimSpace(extractInteractiveCardText(eventContent))
-	}
-	raw := p.fetchInteractiveCardRawContent(messageID)
-	if raw == "" {
-		// Keep local best-effort (may be placeholder) rather than silent drop.
-		return strings.TrimSpace(extractInteractiveCardText(eventContent))
-	}
-	if text := extractInteractiveCardText(raw); strings.TrimSpace(text) != "" {
+	if text := extractInteractiveCardText(eventContent); strings.TrimSpace(text) != "" {
 		return text
 	}
 	return interactiveCardPlaceholder
@@ -2256,6 +2257,18 @@ func (p *Platform) resolveInteractiveCardText(messageID, eventContent string) st
 func interactiveCardTextUseful(text string) bool {
 	t := strings.TrimSpace(text)
 	return t != "" && t != interactiveCardPlaceholder
+}
+
+// isRawCardContent reports whether content already carries raw_card_content
+// shape ({"json_card": "..."}). Used to avoid a redundant re-fetch.
+func isRawCardContent(content string) bool {
+	if strings.TrimSpace(content) == "" {
+		return false
+	}
+	var wrapper struct {
+		JsonCard string `json:"json_card"`
+	}
+	return json.Unmarshal([]byte(content), &wrapper) == nil && wrapper.JsonCard != ""
 }
 
 // fetchInteractiveCardRawContent loads message body with raw_card_content so
@@ -2314,6 +2327,11 @@ func extractInteractiveCardText(content string) string {
 
 	var parts []string
 
+	// Header title first (schema 2.0 card_header or legacy header/title).
+	if title := extractCardHeaderTitle(card); title != "" {
+		parts = append(parts, title)
+	}
+
 	// Schema 2.0: body may use property.elements (standard) or direct elements (simplified).
 	if raw, ok := card["body"]; ok {
 		var body struct {
@@ -2324,7 +2342,7 @@ func extractInteractiveCardText(content string) string {
 			} `json:"property"`
 		}
 		if json.Unmarshal(raw, &body) == nil {
-			if body.Tag == "body" && len(body.Property.Elements) > 0 {
+			if len(body.Property.Elements) > 0 {
 				extractCardElements(body.Property.Elements, &parts)
 			} else if len(body.Elements) > 0 {
 				extractCardElements(body.Elements, &parts)
@@ -2332,26 +2350,9 @@ func extractInteractiveCardText(content string) string {
 		}
 	}
 
-	// Legacy: direct title string + flat/nested elements.
-	if len(parts) == 0 {
-		if raw, ok := card["header"]; ok {
-			var header struct {
-				Title struct {
-					Content string `json:"content"`
-				} `json:"title"`
-			}
-			if json.Unmarshal(raw, &header) == nil && header.Title.Content != "" {
-				parts = append(parts, header.Title.Content)
-			}
-		}
-		if len(parts) == 0 {
-			if raw, ok := card["title"]; ok {
-				var title string
-				if json.Unmarshal(raw, &title) == nil && title != "" {
-					parts = append(parts, title)
-				}
-			}
-		}
+	// Legacy: top-level flat/nested elements (when body produced nothing beyond title).
+	bodyPartsStart := len(parts)
+	if bodyPartsStart <= 1 { // only title or empty — try legacy elements
 		var elements []json.RawMessage
 		if raw, ok := card["elements"]; ok {
 			var nested [][]json.RawMessage
@@ -2380,6 +2381,44 @@ func extractInteractiveCardText(content string) string {
 	return strings.Join(parts, "\n")
 }
 
+// extractCardHeaderTitle pulls the card title from schema 2.0 card_header or legacy header/title.
+func extractCardHeaderTitle(card map[string]json.RawMessage) string {
+	if raw, ok := card["header"]; ok {
+		// Schema 2.0: header.property.title.property.content
+		var h20 struct {
+			Property struct {
+				Title struct {
+					Property struct {
+						Content string `json:"content"`
+					} `json:"property"`
+					Content string `json:"content"`
+				} `json:"title"`
+			} `json:"property"`
+			Title struct {
+				Content string `json:"content"`
+			} `json:"title"`
+		}
+		if json.Unmarshal(raw, &h20) == nil {
+			if t := strings.TrimSpace(h20.Property.Title.Property.Content); t != "" {
+				return t
+			}
+			if t := strings.TrimSpace(h20.Property.Title.Content); t != "" {
+				return t
+			}
+			if t := strings.TrimSpace(h20.Title.Content); t != "" {
+				return t
+			}
+		}
+	}
+	if raw, ok := card["title"]; ok {
+		var title string
+		if json.Unmarshal(raw, &title) == nil {
+			return strings.TrimSpace(title)
+		}
+	}
+	return ""
+}
+
 // extractCardElements recursively extracts text from schema 2.0 card elements.
 // Handles: property.content, property.text (nested element), property.elements (recursive),
 // code_span, code_block (with tokenized contents), text_tag, hr, button (with open_url), etc.
@@ -2389,21 +2428,63 @@ func extractCardElements(elements []json.RawMessage, parts *[]string) {
 			Tag      string `json:"tag"`
 			Content  string `json:"content"`
 			Property struct {
-				Content   string            `json:"content"`
-				Contents  json.RawMessage   `json:"contents"`
-				Language  string            `json:"language"`
-				Elements  []json.RawMessage `json:"elements"`
-				Text      json.RawMessage   `json:"text"`
-				Items     json.RawMessage   `json:"items"`
-				Columns   json.RawMessage   `json:"columns"`
-				Rows      json.RawMessage   `json:"rows"`
-				Behaviors json.RawMessage   `json:"behaviors"`
+				Content      string            `json:"content"`
+				Contents     json.RawMessage   `json:"contents"`
+				Language     string            `json:"language"`
+				Elements     []json.RawMessage `json:"elements"`
+				I18nElements json.RawMessage   `json:"i18nElements"`
+				Text         json.RawMessage   `json:"text"`
+				Items        json.RawMessage   `json:"items"`
+				Columns      json.RawMessage   `json:"columns"`
+				Rows         json.RawMessage   `json:"rows"`
+				Behaviors    json.RawMessage   `json:"behaviors"`
+				URL          json.RawMessage   `json:"url"`
+				UserID       string            `json:"userID"`
+				UserId       string            `json:"user_id"`
 			} `json:"property"`
 		}
 		if json.Unmarshal(raw, &elem) != nil {
 			continue
 		}
 		switch elem.Tag {
+		case "plain_text", "text":
+			if c := strings.TrimSpace(elem.Property.Content); c != "" {
+				*parts = append(*parts, c)
+			} else if c := strings.TrimSpace(elem.Content); c != "" {
+				*parts = append(*parts, c)
+			}
+		case "at":
+			// Mention token; real name is usually in event mentions, keep a marker.
+			*parts = append(*parts, "@user")
+		case "link", "a":
+			label := strings.TrimSpace(elem.Property.Content)
+			if label == "" {
+				label = strings.TrimSpace(elem.Content)
+			}
+			href := ""
+			if len(elem.Property.URL) > 0 {
+				var urlObj struct {
+					URL string `json:"url"`
+				}
+				if json.Unmarshal(elem.Property.URL, &urlObj) == nil {
+					href = urlObj.URL
+				}
+				if href == "" {
+					var s string
+					if json.Unmarshal(elem.Property.URL, &s) == nil {
+						href = s
+					}
+				}
+			}
+			if label != "" && href != "" {
+				*parts = append(*parts, fmt.Sprintf("[%s](%s)", label, href))
+			} else if label != "" {
+				*parts = append(*parts, label)
+			} else if href != "" {
+				*parts = append(*parts, href)
+			}
+		case "img", "image":
+			*parts = append(*parts, "[image]")
 		case "button":
 			// Extract button label text and open_url from behaviors.
 			label := elem.Property.Content
@@ -2494,6 +2575,31 @@ func extractCardElements(elements []json.RawMessage, parts *[]string) {
 		}
 		if len(elem.Property.Elements) > 0 {
 			extractCardElements(elem.Property.Elements, parts)
+		}
+		// Workflow / share cards often put body text only under i18nElements.
+		if len(elem.Property.I18nElements) > 0 {
+			extractCardI18nElements(elem.Property.I18nElements, parts)
+		}
+	}
+}
+
+// extractCardI18nElements picks a preferred locale (zh_cn → en_us → first) and
+// recurses into its element list.
+func extractCardI18nElements(raw json.RawMessage, parts *[]string) {
+	var locales map[string][]json.RawMessage
+	if json.Unmarshal(raw, &locales) != nil || len(locales) == 0 {
+		return
+	}
+	for _, key := range []string{"zh_cn", "zh_hk", "zh_tw", "en_us", "ja_jp"} {
+		if els, ok := locales[key]; ok && len(els) > 0 {
+			extractCardElements(els, parts)
+			return
+		}
+	}
+	for _, els := range locales {
+		if len(els) > 0 {
+			extractCardElements(els, parts)
+			return
 		}
 	}
 }

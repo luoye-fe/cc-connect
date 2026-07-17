@@ -1987,12 +1987,82 @@ func TestExtractInteractiveCardText_Empty(t *testing.T) {
 	}
 }
 
-func TestResolveInteractiveCardText_UsesEventContent(t *testing.T) {
+func TestResolveInteractiveCardText_UsesEventContentWithoutMessageID(t *testing.T) {
+	// No messageID → cannot fetch raw; parse event body directly.
 	p := &Platform{platformName: "feishu"}
 	content := `{"body":{"elements":[{"tag":"markdown","content":"from event"}]}}`
-	got := p.resolveInteractiveCardText("om_any", content)
+	got := p.resolveInteractiveCardText("", content)
 	if got != "from event" {
 		t.Fatalf("got %q, want from event (no API needed)", got)
+	}
+}
+
+func TestResolveInteractiveCardText_PrefersRawOverSimplifiedEvent(t *testing.T) {
+	// Simplified event is "useful" but incomplete — must still prefer raw.
+	const messageID = "om_card_prefer_raw"
+	rawCard := `{"schema":"2.0","header":{"tag":"card_header","property":{"title":{"tag":"plain_text","property":{"content":"Card Title"}}}},"body":{"tag":"body","property":{"elements":[{"tag":"plain_text","property":{"content":"from raw api"}}]}}}`
+	// Event simplified form that would previously short-circuit resolve.
+	eventContent := `{"title":"Card Title","elements":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(t, w, map[string]any{
+				"code": 0, "msg": "success", "expire": 7200,
+				"tenant_access_token": "tenant-token",
+			})
+		case r.URL.Path == "/open-apis/im/v1/messages/"+messageID:
+			if r.URL.Query().Get("card_msg_content_type") != "raw_card_content" {
+				t.Fatalf("query card_msg_content_type = %q", r.URL.Query().Get("card_msg_content_type"))
+			}
+			bodyContent, _ := json.Marshal(map[string]string{"json_card": rawCard})
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(t, w, map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"body": map[string]any{"content": string(bodyContent)}},
+					},
+				},
+			})
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	p := &Platform{
+		platformName: "feishu",
+		domain:       srv.URL,
+		appID:        "cli_test",
+		appSecret:    "secret",
+		client: lark.NewClient("cli_test", "secret",
+			lark.WithOpenBaseUrl(srv.URL),
+			lark.WithHttpClient(srv.Client()),
+		),
+	}
+
+	got := p.resolveInteractiveCardText(messageID, eventContent)
+	if !strings.Contains(got, "from raw api") {
+		t.Fatalf("got %q, want raw body text", got)
+	}
+	if strings.Contains(got, "请升级至最新版本客户端") {
+		t.Fatalf("should not keep simplified fallback text: %q", got)
+	}
+}
+
+func TestResolveInteractiveCardText_SkipsRefetchWhenAlreadyRaw(t *testing.T) {
+	// Content already has json_card wrapper — must not hit the network.
+	p := &Platform{platformName: "feishu"} // client nil; fetch would panic/fail if called
+	inner := `{"body":{"elements":[{"tag":"markdown","content":"already raw"}]}}`
+	wrapper, err := json.Marshal(map[string]string{"json_card": inner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := p.resolveInteractiveCardText("om_should_not_fetch", string(wrapper))
+	if got != "already raw" {
+		t.Fatalf("got %q, want already raw", got)
 	}
 }
 
@@ -2048,7 +2118,44 @@ func TestResolveInteractiveCardText_FallsBackToRawAPI(t *testing.T) {
 	}
 }
 
+func TestExtractInteractiveCardText_Schema20HeaderAndI18n(t *testing.T) {
+	// Mirrors workflow share-card shape (header + markdown + i18n source link).
+	raw := `{
+		"schema":"2.0",
+		"header":{"tag":"card_header","property":{"title":{"tag":"plain_text","property":{"content":"售后类似的权益介绍页面有哪些？"}}}},
+		"body":{"tag":"body","property":{"elements":[
+			{"tag":"markdown","property":{"elements":[
+				{"tag":"at","property":{"userID":"ou_x"}},
+				{"tag":"plain_text","property":{"content":" 根据标题和相关截图开始工作"}}
+			]}},
+			{"tag":"img","property":{"imageID":"4"}},
+			{"tag":"hr","property":{}},
+			{"tag":"markdown","property":{"elements":[],"i18nElements":{"zh_cn":[
+				{"tag":"plain_text","property":{"content":"来自 "}},
+				{"tag":"link","property":{"content":"交易售后体验设计问题收集","url":{"url":"https://example.com/base"}}}
+			]}}}
+		]}}
+	}`
+	got := extractInteractiveCardText(raw)
+	for _, want := range []string{
+		"售后类似的权益介绍页面有哪些？",
+		"根据标题和相关截图开始工作",
+		"[image]",
+		"交易售后体验设计问题收集",
+		"https://example.com/base",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "请升级至最新版本客户端") {
+		t.Fatalf("unexpected simplified fallback in raw parse: %q", got)
+	}
+}
+
 func TestDispatchMessage_InteractiveMainPath(t *testing.T) {
+	// Without messageID fetch client: empty messageID would not apply; here we
+	// pass messageID but no client so raw fetch fails and event content is used.
 	got := make(chan *core.Message, 1)
 	p := &Platform{
 		platformName: "feishu",
@@ -2058,12 +2165,13 @@ func TestDispatchMessage_InteractiveMainPath(t *testing.T) {
 	}
 	content := `{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"card main path ok"}]}}`
 	// Empty userID avoids Contact API name resolve (no client in this unit test).
+	// Empty messageID avoids raw fetch (no client); exercises event-body path.
 	p.dispatchMessage(
 		context.Background(),
 		"interactive",
 		content,
 		nil,
-		"om_interactive",
+		"",
 		"feishu:oc_chat:ou_user",
 		"",
 		"",
@@ -2076,9 +2184,6 @@ func TestDispatchMessage_InteractiveMainPath(t *testing.T) {
 	case msg := <-got:
 		if msg.Content != "card main path ok" {
 			t.Fatalf("Content = %q, want card main path ok", msg.Content)
-		}
-		if msg.MessageID != "om_interactive" {
-			t.Fatalf("MessageID = %q", msg.MessageID)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for interactive dispatch")
