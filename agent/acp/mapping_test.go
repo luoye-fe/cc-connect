@@ -179,6 +179,42 @@ func TestMapSessionUpdate_reasoningChunk(t *testing.T) {
 	}
 }
 
+// Grok Build ACP streams chain-of-thought as agent_thought_chunk.
+// Regression: must map to EventThinking, not EventText (would leak into final reply).
+func TestMapSessionUpdate_agentThoughtChunk_NotText(t *testing.T) {
+	params := json.RawMessage(`{
+		"sessionId": "s1",
+		"update": {
+			"sessionUpdate": "agent_thought_chunk",
+			"content": {"type": "text", "text": "The user wants me to reply with hello."}
+		}
+	}`)
+	evs := mapSessionUpdate("", params)
+	if len(evs) != 1 {
+		t.Fatalf("got %d events: %+v", len(evs), evs)
+	}
+	if evs[0].Type != core.EventThinking {
+		t.Fatalf("type = %q, want %q (thought must not become final text)", evs[0].Type, core.EventThinking)
+	}
+	if evs[0].Content != "The user wants me to reply with hello." {
+		t.Fatalf("content = %q", evs[0].Content)
+	}
+}
+
+func TestMapSessionUpdate_agentMessageChunk_StillText(t *testing.T) {
+	params := json.RawMessage(`{
+		"sessionId": "s1",
+		"update": {
+			"sessionUpdate": "agent_message_chunk",
+			"content": {"type": "text", "text": "hello."}
+		}
+	}`)
+	evs := mapSessionUpdate("", params)
+	if len(evs) != 1 || evs[0].Type != core.EventText || evs[0].Content != "hello." {
+		t.Fatalf("got %+v", evs)
+	}
+}
+
 func TestMapSessionUpdate_toolCall(t *testing.T) {
 	params := json.RawMessage(`{
 		"sessionId": "s1",
