@@ -52,8 +52,21 @@ type acpSession struct {
 	availableModes []acpModeInfo
 	currentMode    string
 
+	// thoughtMu guards coalescing of token-streamed agent_thought_chunk
+	// updates (e.g. Grok Build). Without this, each token becomes a
+	// separate EventThinking and the IM progress card shows one word per line.
+	thoughtMu          sync.Mutex
+	thoughtBuf         strings.Builder
+	thoughtSessionID   string
+	thoughtLastEmit    time.Time
+	thoughtLastEmitted string
+
 	callbacks sessionCallbacks // may be nil (tests, integration harness)
 }
+
+// thoughtEmitMinInterval is the minimum time between intermediate
+// EventThinking emissions while tokens are still streaming.
+const thoughtEmitMinInterval = 400 * time.Millisecond
 
 type permState struct {
 	RPCID   json.RawMessage
@@ -376,10 +389,68 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 	// Debug log to capture raw session/update JSON for troubleshooting vendor compatibility
 	slog.Debug("acp: session/update", "session_id", sid, "params", string(params))
 	for _, ev := range mapSessionUpdate(sid, params) {
+		if ev.Type == core.EventThinking {
+			// Coalesce token-streamed thought chunks into fewer EventThinking
+			// events that carry the full accumulated thought so far.
+			s.bufferThought(ev)
+			continue
+		}
+		// Non-thinking stream events mark the end of a thought segment.
+		s.flushThought()
 		s.emit(ev)
 	}
 }
 
+// bufferThought appends a thought delta and optionally emits a throttled
+// snapshot EventThinking (full text so far).
+func (s *acpSession) bufferThought(ev core.Event) {
+	if ev.Content == "" {
+		return
+	}
+	s.thoughtMu.Lock()
+	if s.thoughtSessionID == "" {
+		s.thoughtSessionID = ev.SessionID
+	}
+	s.thoughtBuf.WriteString(ev.Content)
+	full := s.thoughtBuf.String()
+	shouldEmit := s.thoughtLastEmit.IsZero() || time.Since(s.thoughtLastEmit) >= thoughtEmitMinInterval
+	if shouldEmit {
+		s.thoughtLastEmit = time.Now()
+		s.thoughtLastEmitted = full
+	}
+	s.thoughtMu.Unlock()
+	if shouldEmit {
+		s.emit(core.Event{
+			Type:      core.EventThinking,
+			Content:   full,
+			SessionID: ev.SessionID,
+		})
+	}
+}
+
+// flushThought emits any buffered thought that has not yet been sent, then resets.
+func (s *acpSession) flushThought() {
+	s.thoughtMu.Lock()
+	full := s.thoughtBuf.String()
+	last := s.thoughtLastEmitted
+	sid := s.thoughtSessionID
+	s.thoughtBuf.Reset()
+	s.thoughtLastEmit = time.Time{}
+	s.thoughtLastEmitted = ""
+	s.thoughtSessionID = ""
+	s.thoughtMu.Unlock()
+	if full == "" || full == last {
+		return
+	}
+	if sid == "" {
+		sid = s.currentACPSessionID()
+	}
+	s.emit(core.Event{
+		Type:      core.EventThinking,
+		Content:   full,
+		SessionID: sid,
+	})
+}
 // maybeAbsorbCurrentModeUpdate watches session/update notifications
 // for `current_mode_update` (server-driven mode switch, e.g. when the
 // user toggles modes via the Windsurf/IDE UI while cc-connect is
@@ -622,6 +693,9 @@ func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAt
 	}
 	slog.Debug("acp: session/prompt response", "session_id", sid, "response_len", len(res), "response", string(res))
 
+	// Flush any trailing thought tokens that never hit a non-thinking event.
+	s.flushThought()
+
 	// Text was streamed via session/update; engine aggregates EventText.
 	s.emit(core.Event{
 		Type:      core.EventResult,
@@ -725,6 +799,7 @@ func (s *acpSession) Alive() bool {
 }
 
 func (s *acpSession) Close() error {
+	s.flushThought()
 	s.alive.Store(false)
 	s.cancel()
 	if s.cmd != nil && s.cmd.Process != nil {
