@@ -1941,3 +1941,215 @@ func TestFlushImageBatchesEmptySafe(t *testing.T) {
 	// Should not panic, should not block.
 	p.flushImageBatches()
 }
+
+func TestExtractInteractiveCardText_Schema20Body(t *testing.T) {
+	// Simplified schema 2.0 card (matches buildCardJSON-style body.elements).
+	raw := `{
+		"schema": "2.0",
+		"body": {
+			"elements": [
+				{"tag": "markdown", "content": "Alert: disk full"},
+				{"tag": "button", "property": {"content": "Open", "behaviors": [{"type": "open_url", "url": "https://example.com"}]}}
+			]
+		}
+	}`
+	got := extractInteractiveCardText(raw)
+	if !strings.Contains(got, "Alert: disk full") {
+		t.Fatalf("missing body text: %q", got)
+	}
+	if !strings.Contains(got, "[Open](https://example.com)") {
+		t.Fatalf("missing button link: %q", got)
+	}
+}
+
+func TestExtractInteractiveCardText_JsonCardWrapper(t *testing.T) {
+	inner := `{"header":{"title":{"content":"Incident"}},"elements":[{"tag":"text","text":"CPU spike"}]}`
+	wrapper, err := json.Marshal(map[string]string{"json_card": inner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := extractInteractiveCardText(string(wrapper))
+	if !strings.Contains(got, "Incident") && !strings.Contains(got, "CPU spike") {
+		// header title and/or text element should surface
+		t.Fatalf("expected card text from json_card wrapper, got %q", got)
+	}
+	if got == interactiveCardPlaceholder {
+		t.Fatal("wrapper should not fall back to placeholder")
+	}
+}
+
+func TestExtractInteractiveCardText_Empty(t *testing.T) {
+	if got := extractInteractiveCardText(""); got != interactiveCardPlaceholder {
+		t.Fatalf("empty = %q, want placeholder", got)
+	}
+	if got := extractInteractiveCardText("not-json"); got != interactiveCardPlaceholder {
+		t.Fatalf("invalid = %q, want placeholder", got)
+	}
+}
+
+func TestResolveInteractiveCardText_UsesEventContent(t *testing.T) {
+	p := &Platform{platformName: "feishu"}
+	content := `{"body":{"elements":[{"tag":"markdown","content":"from event"}]}}`
+	got := p.resolveInteractiveCardText("om_any", content)
+	if got != "from event" {
+		t.Fatalf("got %q, want from event (no API needed)", got)
+	}
+}
+
+func TestResolveInteractiveCardText_FallsBackToRawAPI(t *testing.T) {
+	const messageID = "om_card_1"
+	rawCard := `{"body":{"elements":[{"tag":"markdown","content":"from raw api"}]}}`
+	// Event body is unusable (simplified / empty-ish template shell).
+	eventContent := `{"template_id":"AAqxxxx"}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(t, w, map[string]any{
+				"code": 0, "msg": "success", "expire": 7200,
+				"tenant_access_token": "tenant-token",
+			})
+		case r.URL.Path == "/open-apis/im/v1/messages/"+messageID:
+			if r.URL.Query().Get("card_msg_content_type") != "raw_card_content" {
+				t.Fatalf("query card_msg_content_type = %q", r.URL.Query().Get("card_msg_content_type"))
+			}
+			// Feishu wraps raw card as json string inside body.content.
+			bodyContent, _ := json.Marshal(map[string]string{"json_card": rawCard})
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(t, w, map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"body": map[string]any{"content": string(bodyContent)}},
+					},
+				},
+			})
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	p := &Platform{
+		platformName: "feishu",
+		domain:       srv.URL,
+		appID:        "cli_test",
+		appSecret:    "secret",
+		client: lark.NewClient("cli_test", "secret",
+			lark.WithOpenBaseUrl(srv.URL),
+			lark.WithHttpClient(srv.Client()),
+		),
+	}
+
+	got := p.resolveInteractiveCardText(messageID, eventContent)
+	if got != "from raw api" {
+		t.Fatalf("got %q, want from raw api", got)
+	}
+}
+
+func TestDispatchMessage_InteractiveMainPath(t *testing.T) {
+	got := make(chan *core.Message, 1)
+	p := &Platform{
+		platformName: "feishu",
+		handler: func(_ core.Platform, msg *core.Message) {
+			got <- msg
+		},
+	}
+	content := `{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"card main path ok"}]}}`
+	// Empty userID avoids Contact API name resolve (no client in this unit test).
+	p.dispatchMessage(
+		context.Background(),
+		"interactive",
+		content,
+		nil,
+		"om_interactive",
+		"feishu:oc_chat:ou_user",
+		"",
+		"",
+		replyContext{messageID: "om_interactive", sessionKey: "feishu:oc_chat:ou_user"},
+		"",
+		0,
+	)
+
+	select {
+	case msg := <-got:
+		if msg.Content != "card main path ok" {
+			t.Fatalf("Content = %q, want card main path ok", msg.Content)
+		}
+		if msg.MessageID != "om_interactive" {
+			t.Fatalf("MessageID = %q", msg.MessageID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for interactive dispatch")
+	}
+}
+
+func TestDispatchMessage_InteractiveFallsBackToRawAPI(t *testing.T) {
+	const messageID = "om_card_main"
+	rawCard := `{"body":{"elements":[{"tag":"markdown","content":"fetched card body"}]}}`
+	got := make(chan *core.Message, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(t, w, map[string]any{
+				"code": 0, "msg": "success", "expire": 7200,
+				"tenant_access_token": "tenant-token",
+			})
+		case r.URL.Path == "/open-apis/im/v1/messages/"+messageID:
+			bodyContent, _ := json.Marshal(map[string]string{"json_card": rawCard})
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(t, w, map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"body": map[string]any{"content": string(bodyContent)}},
+					},
+				},
+			})
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	p := &Platform{
+		platformName: "feishu",
+		domain:       srv.URL,
+		appID:        "cli_test",
+		appSecret:    "secret",
+		client: lark.NewClient("cli_test", "secret",
+			lark.WithOpenBaseUrl(srv.URL),
+			lark.WithHttpClient(srv.Client()),
+		),
+		handler: func(_ core.Platform, msg *core.Message) {
+			got <- msg
+		},
+	}
+
+	// Event content only has template_id — local parse yields placeholder.
+	p.dispatchMessage(
+		context.Background(),
+		"interactive",
+		`{"template_id":"AAqxxxx"}`,
+		nil,
+		messageID,
+		"feishu:oc_chat:ou_user",
+		"",
+		"",
+		replyContext{messageID: messageID, sessionKey: "feishu:oc_chat:ou_user"},
+		"",
+		0,
+	)
+
+	select {
+	case msg := <-got:
+		if msg.Content != "fetched card body" {
+			t.Fatalf("Content = %q, want fetched card body", msg.Content)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for interactive dispatch with raw fallback")
+	}
+}

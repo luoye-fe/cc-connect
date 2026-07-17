@@ -1680,6 +1680,25 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 			UserMessageTimeMs: createTimeMs,
 		})
 
+	case "interactive":
+		// Main inbound path: interactive cards used to fall through to
+		// "unsupported". Resolve via the shared helper so quote chain,
+		// merge_forward, and this path stay in sync; parse upgrades only
+		// need extractInteractiveCardText.
+		text := p.resolveInteractiveCardText(messageID, content)
+		if strings.TrimSpace(text) == "" {
+			slog.Debug(p.tag()+": interactive card produced no content", "message_id", messageID)
+			return
+		}
+		p.dispatchCoreMessage(&core.Message{
+			SessionKey: sessionKey, Platform: p.platformName,
+			MessageID: messageID,
+			UserID:    userID, UserName: userName, ChatName: chatName,
+			Content: text, ExtraContent: quoted.text, Images: quoted.images,
+			ReplyCtx:          rctx,
+			UserMessageTimeMs: createTimeMs,
+		})
+
 	default:
 		slog.Debug(p.tag()+": ignoring unsupported message type", "type", msgType)
 	}
@@ -2025,7 +2044,9 @@ func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *ch
 			}
 		}
 	case "interactive":
-		text = extractInteractiveCardText(content)
+		// Content is already fetched with raw_card_content; parse only (no
+		// re-fetch). messageID empty disables the raw fallback in resolve.
+		text = p.resolveInteractiveCardText("", content)
 	default:
 		text = fmt.Sprintf("[%s]", item.MsgType)
 	}
@@ -2198,11 +2219,85 @@ func extractPostPlainText(content string) string {
 	return strings.Join(parts, "\n")
 }
 
+// interactiveCardPlaceholder is returned when card JSON cannot be parsed into
+// readable text. resolveInteractiveCardText treats this as "unusable" and may
+// re-fetch via raw_card_content.
+const interactiveCardPlaceholder = "[interactive card]"
+
+// resolveInteractiveCardText is the single call-site entry for turning a Feishu
+// interactive card into agent-readable text.
+//
+//   - Prefer parsing eventContent / already-fetched body content locally.
+//   - When local parse is empty or only yields the placeholder, and messageID
+//     is set, re-fetch with card_msg_content_type=raw_card_content (event bodies
+//     and default Get responses are often simplified).
+//
+// Parse-quality upgrades should go into extractInteractiveCardText (and its
+// helpers). Callers (main inbound path, quote chain, merge_forward) must use
+// this function so they stay consistent.
+func (p *Platform) resolveInteractiveCardText(messageID, eventContent string) string {
+	if text := extractInteractiveCardText(eventContent); interactiveCardTextUseful(text) {
+		return text
+	}
+	if messageID == "" {
+		return strings.TrimSpace(extractInteractiveCardText(eventContent))
+	}
+	raw := p.fetchInteractiveCardRawContent(messageID)
+	if raw == "" {
+		// Keep local best-effort (may be placeholder) rather than silent drop.
+		return strings.TrimSpace(extractInteractiveCardText(eventContent))
+	}
+	if text := extractInteractiveCardText(raw); strings.TrimSpace(text) != "" {
+		return text
+	}
+	return interactiveCardPlaceholder
+}
+
+func interactiveCardTextUseful(text string) bool {
+	t := strings.TrimSpace(text)
+	return t != "" && t != interactiveCardPlaceholder
+}
+
+// fetchInteractiveCardRawContent loads message body with raw_card_content so
+// schema 2.0 cards return full json_card instead of simplified final state.
+func (p *Platform) fetchInteractiveCardRawContent(messageID string) string {
+	if messageID == "" || p.client == nil {
+		return ""
+	}
+	apiPath := fmt.Sprintf("/open-apis/im/v1/messages/%s?card_msg_content_type=raw_card_content", messageID)
+	apiResp, err := p.client.Get(context.Background(), apiPath, nil, larkcore.AccessTokenTypeTenant)
+	if err != nil {
+		slog.Debug(p.tag()+": fetch interactive card raw content failed", "message_id", messageID, "error", err)
+		return ""
+	}
+	var resp struct {
+		Code int `json:"code"`
+		Data struct {
+			Items []struct {
+				Body struct {
+					Content string `json:"content"`
+				} `json:"body"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(apiResp.RawBody, &resp); err != nil || resp.Code != 0 || len(resp.Data.Items) == 0 {
+		slog.Debug(p.tag()+": fetch interactive card raw content: parse failed or no data", "message_id", messageID)
+		return ""
+	}
+	return resp.Data.Items[0].Body.Content
+}
+
 // extractInteractiveCardText extracts readable text from a Feishu interactive card JSON.
 // With raw_card_content, the response wraps the card in {"json_card": "...", ...}.
 // Supports schema 2.0 (body.property.elements with recursive nesting) and
 // legacy format (top-level title + elements).
+//
+// This is the pure parser — improve card format coverage here when parse quality
+// is insufficient. Call sites should go through resolveInteractiveCardText.
 func extractInteractiveCardText(content string) string {
+	if strings.TrimSpace(content) == "" {
+		return interactiveCardPlaceholder
+	}
 	// Try raw_card_content format: {"json_card": "<escaped JSON>", ...}
 	var wrapper struct {
 		JsonCard string `json:"json_card"`
@@ -2214,7 +2309,7 @@ func extractInteractiveCardText(content string) string {
 
 	var card map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(cardJSON), &card); err != nil {
-		return "[interactive card]"
+		return interactiveCardPlaceholder
 	}
 
 	var parts []string
@@ -2280,7 +2375,7 @@ func extractInteractiveCardText(content string) string {
 	}
 
 	if len(parts) == 0 {
-		return "[interactive card]"
+		return interactiveCardPlaceholder
 	}
 	return strings.Join(parts, "\n")
 }
@@ -2634,6 +2729,16 @@ func (p *Platform) formatMergeForwardTree(parentID string, childrenMap map[strin
 		case "merge_forward":
 			sb.WriteString(fmt.Sprintf("%s[%s] %s: [forwarded messages]\n", indent, ts, senderName))
 			p.formatMergeForwardTree(msgID, childrenMap, nameMap, sb, images, files, depth+1)
+
+		case "interactive":
+			cardText := p.resolveInteractiveCardText(msgID, content)
+			if cardText == "" {
+				cardText = interactiveCardPlaceholder
+			}
+			sb.WriteString(fmt.Sprintf("%s[%s] %s:\n", indent, ts, senderName))
+			for _, line := range strings.Split(cardText, "\n") {
+				sb.WriteString(fmt.Sprintf("%s    %s\n", indent, line))
+			}
 
 		default:
 			sb.WriteString(fmt.Sprintf("%s[%s] %s: [%s message]\n", indent, ts, senderName, msgType))
