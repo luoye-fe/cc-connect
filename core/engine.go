@@ -4835,6 +4835,80 @@ var agentErrorHandlers = []agentErrorHandler{
 	{"Session not found", MsgSessionNotFound},
 }
 
+// foldPendingAgentTextBeforeProcess handles text that arrived before a process
+// event (tool use / thinking display). Agentic ACP agents often emit
+// agent_message_chunk as mid-turn status narration ("I'll read the rules next").
+//
+// When a progress card is active, that narration is folded into the card as an
+// info entry and the stream_preview message is discarded — so it never becomes
+// a permanent standalone IM message. Without a progress card, behavior stays
+// the legacy freeze+detach (commit preview as permanent) path.
+func foldPendingAgentTextBeforeProcess(
+	sp *streamPreview,
+	cp *compactProgressWriter,
+	p Platform,
+	replyCtx any,
+	textParts []string,
+	segmentStart int,
+	silentHold bool,
+	infoMaxLen int,
+	sendWorkspace func(Platform, any, string),
+) (newSegmentStart int, newSilentHold bool) {
+	previewActive := sp.canPreview()
+	if len(textParts) <= segmentStart {
+		if previewActive && cp.Active() {
+			// No new text, but drop an empty/idle preview so tools own the card.
+			sp.discard()
+		} else if previewActive {
+			sp.freeze()
+			sp.detachPreview()
+		}
+		return segmentStart, silentHold
+	}
+
+	segment := strings.Join(textParts[segmentStart:], "")
+	newSegmentStart = len(textParts)
+	newSilentHold = false
+
+	if cp.Active() {
+		if strings.TrimSpace(segment) != "" {
+			preview := truncateIf(segment, infoMaxLen)
+			// Best-effort fold into progress; ignore failure (still avoid permanent msg).
+			_ = cp.AppendEvent(ProgressEntryInfo, preview, "", segment)
+		}
+		// Delete in-flight stream preview so status narration is not left in chat.
+		if previewActive || spHasPreviewHandle(sp) {
+			sp.discard()
+		}
+		return newSegmentStart, newSilentHold
+	}
+
+	// Legacy path: commit stream preview (or send raw) as a permanent message.
+	if !previewActive {
+		if strings.TrimSpace(segment) != "" {
+			for _, chunk := range splitMessage(segment, maxPlatformMessageLen) {
+				sendWorkspace(p, replyCtx, chunk)
+			}
+		}
+	}
+	sp.freeze()
+	if previewActive {
+		sp.detachPreview()
+	}
+	return newSegmentStart, newSilentHold
+}
+
+// spHasPreviewHandle reports whether streamPreview still holds a live message
+// handle even if canPreview() is false (e.g. degraded after partial failure).
+func spHasPreviewHandle(sp *streamPreview) bool {
+	if sp == nil {
+		return false
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.previewMsgID != nil
+}
+
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any) {
 	if msgID != "" {
 		state.mu.Lock()
@@ -5148,29 +5222,27 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if e.display.ThinkingMessages && event.Content != "" {
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
-					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
+					// Prefer full-snapshot thinking (ACP coalesced buffer) over
+					// token deltas so the card does not flicker one word at a time.
+					nextThinking := event.Content
+					if cardThinkingText != "" && !strings.HasPrefix(nextThinking, cardThinkingText) &&
+						!strings.HasPrefix(cardThinkingText, nextThinking) {
+						// Unrelated delta fragment — append.
+						nextThinking = cardThinkingText + nextThinking
+					}
+					cardThinkingText = truncateIf(nextThinking, e.display.ThinkingMaxLen)
 					_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
-				// Flush accumulated text segment before thinking display
-				previewActive := sp.canPreview()
-				if len(textParts) > segmentStart {
-					if !previewActive {
-						segment := strings.Join(textParts[segmentStart:], "")
-						if segment != "" {
-							for _, chunk := range splitMessage(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
-						}
-					}
-					segmentStart = len(textParts)
-					silentHold = false
-				}
-				sp.freeze()
-				if previewActive {
-					sp.detachPreview() // keep frozen preview visible as permanent message
-				}
+				// Flush accumulated text segment before thinking display.
+				// When progress card is active, fold mid-turn agent narration into
+				// the card and drop the stream preview so it does not become a
+				// permanent chat message (common with ACP agents that emit
+				// agent_message_chunk status lines before tools).
+				segmentStart, silentHold = foldPendingAgentTextBeforeProcess(
+					sp, cp, p, replyCtx, textParts, segmentStart, silentHold, e.display.ThinkingMaxLen, sendWorkspace,
+				)
 				preview := truncateIf(event.Content, e.display.ThinkingMaxLen)
 				thinkingMsg := fmt.Sprintf(e.i18n.T(MsgThinking), preview)
 				if !cp.AppendEvent(ProgressEntryThinking, preview, "", thinkingMsg) {
@@ -5261,24 +5333,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
-				// Flush accumulated text segment before tool display
-				previewActive := sp.canPreview()
-				if len(textParts) > segmentStart {
-					if !previewActive {
-						segment := strings.Join(textParts[segmentStart:], "")
-						if segment != "" {
-							for _, chunk := range splitMessage(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
-						}
-					}
-					segmentStart = len(textParts)
-					silentHold = false
-				}
-				sp.freeze()
-				if previewActive {
-					sp.detachPreview() // keep frozen preview visible as permanent message
-				}
+				// Flush accumulated text before tool display. With progress cards,
+				// fold agent_message narration into the card and drop stream
+				// preview so status lines do not become standalone IM messages.
+				segmentStart, silentHold = foldPendingAgentTextBeforeProcess(
+					sp, cp, p, replyCtx, textParts, segmentStart, silentHold, e.display.ThinkingMaxLen, sendWorkspace,
+				)
 				toolInput := event.ToolInput
 				var formattedInput string
 				if toolInput == "" {
@@ -5632,7 +5692,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && len(textParts) > 0 {
-				fullResponse = strings.Join(textParts, "")
+				// With tool progress shown, mid-turn agent_message narration was
+				// either folded into the progress card or committed as an earlier
+				// segment. Deliver only the post-tool segment as the final reply
+				// so status lines are not repeated in the answer message.
+				if e.display.ToolMessages && segmentStart > 0 && segmentStart < len(textParts) {
+					fullResponse = strings.Join(textParts[segmentStart:], "")
+				}
+				if strings.TrimSpace(fullResponse) == "" {
+					fullResponse = strings.Join(textParts, "")
+				}
 			}
 			if fullResponse == "" {
 				fullResponse = e.i18n.T(MsgEmptyResponse)
