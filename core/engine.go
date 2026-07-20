@@ -4184,7 +4184,7 @@ func (e *Engine) getOrCreateInteractiveStateWithTrigger(sessionKey string, p Pla
 	}
 	isResume := startSessionID != ""
 	startAt := time.Now()
-	agentSession, err := agent.StartSession(e.ctx, startSessionID)
+	agentSession, err := e.startAgentSession(agent, session, startSessionID)
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
@@ -4197,7 +4197,7 @@ func (e *Engine) getOrCreateInteractiveStateWithTrigger(sessionKey string, p Pla
 			session.SetAgentSessionID("", agent.Name())
 			sessions.Save()
 			startAt = time.Now()
-			agentSession, err = agent.StartSession(e.ctx, "")
+			agentSession, err = e.startAgentSession(agent, session, "")
 			startElapsed = time.Since(startAt)
 			if err == nil {
 				slog.Info("fresh session started after resume failure",
@@ -9696,6 +9696,8 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 
+	session := sessions.GetOrCreateActive(msg.SessionKey)
+
 	if len(args) == 0 {
 		if !supportsCards(p) {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
@@ -9703,11 +9705,15 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 			models := switcher.AvailableModels(fetchCtx)
 
 			var sb strings.Builder
-			current := switcher.GetModel()
+			current := e.effectiveModel(session, agent)
 			if current == "" {
 				sb.WriteString(e.i18n.T(MsgModelDefault))
 			} else {
 				sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+				sb.WriteString("\n")
+			}
+			if def := switcher.GetModel(); def != "" && def != current {
+				sb.WriteString(e.i18n.Tf(MsgModelProjectDefault, def))
 				sb.WriteString("\n")
 			}
 			sb.WriteString("\n")
@@ -9756,6 +9762,20 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 
+	// /model reset — clear session override
+	if len(args) == 1 && strings.EqualFold(strings.TrimSpace(args[0]), "reset") {
+		session.ClearModelOverride()
+		sessions.Save()
+		e.cleanupInteractiveState(interactiveKey)
+		def := switcher.GetModel()
+		if def == "" {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModelResetDefaultEmpty))
+		} else {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelReset, def))
+		}
+		return
+	}
+
 	targetInput, ok := parseModelSwitchArgs(args)
 	if !ok {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModelUsage))
@@ -9763,6 +9783,18 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	}
 
 	target := strings.TrimSpace(targetInput)
+	if strings.EqualFold(target, "reset") {
+		session.ClearModelOverride()
+		sessions.Save()
+		e.cleanupInteractiveState(interactiveKey)
+		def := switcher.GetModel()
+		if def == "" {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModelResetDefaultEmpty))
+		} else {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelReset, def))
+		}
+		return
+	}
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
@@ -9770,12 +9802,8 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		target = resolveModelSwitchTarget(target, models)
 	}
 
-	target, err = e.switchModelOnAgent(agent, target, agent == e.agent)
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, err))
-		return
-	}
-	e.persistWorkspaceModelOverride(interactiveKey, msg.SessionKey, agent, target)
+	// Session-scoped only: do not SetModel / write config.toml.
+	session.SetModelOverride(target)
 	e.cleanupInteractiveState(interactiveKey)
 
 	// Keep the existing agent session ID so the next StartSession uses
@@ -9841,8 +9869,48 @@ func parseModelSwitchArgs(args []string) (string, bool) {
 	return "", false
 }
 
+// effectiveModel resolves the model for a conversation:
+// session override > workspace override > agent/provider default.
+func (e *Engine) effectiveModel(session *Session, agent Agent) string {
+	if session != nil {
+		if m := session.GetModelOverride(); m != "" {
+			return m
+		}
+	}
+	if e.projectState != nil && e.multiWorkspace {
+		if wd, ok := agent.(interface{ GetWorkDir() string }); ok {
+			if dir := strings.TrimSpace(wd.GetWorkDir()); dir != "" {
+				if m := e.projectState.WorkspaceModelOverride(normalizeWorkspacePath(dir)); m != "" {
+					return m
+				}
+			}
+		}
+	}
+	if switcher, ok := agent.(ModelSwitcher); ok {
+		return switcher.GetModel()
+	}
+	return ""
+}
+
+// startAgentSession starts or resumes an agent process, applying per-session model
+// via SessionStarterWithOptions when available (race-free concurrent sessions).
+func (e *Engine) startAgentSession(agent Agent, session *Session, sessionID string) (AgentSession, error) {
+	model := e.effectiveModel(session, agent)
+	if starter, ok := agent.(SessionStarterWithOptions); ok {
+		return starter.StartSessionWithOptions(e.ctx, sessionID, StartSessionOptions{Model: model})
+	}
+	if model != "" {
+		if switcher, ok := agent.(ModelSwitcher); ok && switcher.GetModel() != model {
+			slog.Debug("agent lacks SessionStarterWithOptions; session model override ignored until supported",
+				"agent", agent.Name(), "session_model", model, "agent_model", switcher.GetModel())
+		}
+	}
+	return agent.StartSession(e.ctx, sessionID)
+}
+
 // switchModel applies a runtime model selection to the global engine agent and
 // persists the change so reloads keep the selected default.
+// Used by management API / project defaults — not by chat `/model switch`.
 func (e *Engine) switchModel(target string) (string, error) {
 	return e.switchModelOnAgent(e.agent, target, true)
 }
@@ -12150,6 +12218,19 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 		return e.renderModelCard(sessionKey)
 	}
 	target = strings.TrimSpace(target)
+	session := sessions.GetOrCreateActive(sessionKey)
+	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
+
+	if strings.EqualFold(target, "reset") {
+		session.ClearModelOverride()
+		sessions.Save()
+		e.cleanupInteractiveState(interactiveKey)
+		def := switcher.GetModel()
+		if def == "" {
+			def = e.i18n.T(MsgModelDefaultShort)
+		}
+		return e.renderModelSwitchResultCard(def, nil)
+	}
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 		models := switcher.AvailableModels(fetchCtx)
@@ -12157,17 +12238,11 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 		cancel()
 	}
 
-	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
-	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
-	if err == nil {
-		e.persistWorkspaceModelOverride(interactiveKey, sessionKey, agent, resolved)
-	}
+	session.SetModelOverride(target)
+	sessions.Save()
 	e.cleanupInteractiveState(interactiveKey)
-	if err == nil {
-		sessions.Save()
-	}
 
-	return e.renderModelSwitchResultCard(resolved, err)
+	return e.renderModelSwitchResultCard(target, nil)
 }
 
 func (e *Engine) persistWorkspaceModelOverride(interactiveKey, sessionKey string, agent Agent, model string) {
@@ -12769,12 +12844,18 @@ func (e *Engine) pushDeleteModeResultCard(sessionKey string) {
 }
 
 func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveState, agent Agent, sessions *SessionManager, target string) {
-	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
-	if err == nil {
-		interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
-		e.persistWorkspaceModelOverride(interactiveKey, sessionKey, agent, resolved)
-		sessions.Save()
+	session := sessions.GetOrCreateActive(sessionKey)
+	resolved := strings.TrimSpace(target)
+	var err error
+	if strings.EqualFold(resolved, "reset") {
+		session.ClearModelOverride()
+		if switcher, ok := agent.(ModelSwitcher); ok {
+			resolved = switcher.GetModel()
+		}
+	} else {
+		session.SetModelOverride(resolved)
 	}
+	sessions.Save()
 
 	resultCard := e.renderModelSwitchResultCard(resolved, err)
 	if state != nil {
@@ -13012,13 +13093,19 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 	defer cancel()
 	models := switcher.AvailableModels(fetchCtx)
-	current := switcher.GetModel()
+	_, sessions := e.sessionContextForKey(sessionKey)
+	session := sessions.GetOrCreateActive(sessionKey)
+	current := e.effectiveModel(session, agent)
 
 	var sb strings.Builder
 	if current == "" {
 		sb.WriteString(e.i18n.T(MsgModelDefault))
 	} else {
 		sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+	}
+	if def := switcher.GetModel(); def != "" && def != current {
+		sb.WriteString("\n")
+		sb.WriteString(e.i18n.Tf(MsgModelProjectDefault, def))
 	}
 
 	var opts []CardSelectOption
@@ -15888,7 +15975,7 @@ func (e *Engine) HandleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	// Use the engine context (not the relay timeout context) so that the
 	// agent process is not killed when the relay deadline fires. The relay
 	// timeout only controls how long we *wait* for the response.
-	agentSession, err := agent.StartSession(e.ctx, session.GetAgentSessionID())
+	agentSession, err := e.startAgentSession(agent, session, session.GetAgentSessionID())
 	if err != nil {
 		// Resume failed — fall back to a fresh session so the relay is not
 		// permanently broken by a corrupted/stale session ID.
@@ -15897,7 +15984,7 @@ func (e *Engine) HandleRelay(ctx context.Context, fromProject, sourceSessionKey,
 				"relay_key", relaySessionKey, "error", err)
 			session.SetAgentSessionID("", agent.Name())
 			sessions.Save()
-			agentSession, err = agent.StartSession(e.ctx, "")
+			agentSession, err = e.startAgentSession(agent, session, "")
 		}
 		if err != nil {
 			return "", fmt.Errorf("start relay session: %w", err)

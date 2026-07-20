@@ -82,6 +82,25 @@ func TestWorkspaceAgentOptions_PreservesStdIOAppServerURL(t *testing.T) {
 	}
 }
 
+func TestJoinOpenAIModelsURL(t *testing.T) {
+	tests := []struct {
+		base string
+		want string
+	}{
+		{"", "https://api.openai.com/v1/models"},
+		{"https://api.openai.com", "https://api.openai.com/v1/models"},
+		{"https://api.openai.com/v1", "https://api.openai.com/v1/models"},
+		{"https://api.x.ai/v1", "https://api.x.ai/v1/models"},
+		{"https://airouter.bytedance.net/v1", "https://airouter.bytedance.net/v1/models"},
+		{"https://dashscope.aliyuncs.com/compatible-mode/v1", "https://dashscope.aliyuncs.com/compatible-mode/v1/models"},
+	}
+	for _, tt := range tests {
+		if got := joinOpenAIModelsURL(tt.base); got != tt.want {
+			t.Errorf("joinOpenAIModelsURL(%q) = %q, want %q", tt.base, got, tt.want)
+		}
+	}
+}
+
 func TestIsCodexChatModel(t *testing.T) {
 	tests := []struct {
 		id   string

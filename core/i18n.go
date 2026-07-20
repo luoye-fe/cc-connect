@@ -298,13 +298,17 @@ const (
 
 	MsgStatusTitle           MsgKey = "status_title"
 	MsgReplyFooterRemaining  MsgKey = "reply_footer_remaining"
-	MsgModelCurrent          MsgKey = "model_current"
-	MsgModelChanged          MsgKey = "model_changed"
-	MsgModelChangeFailed     MsgKey = "model_change_failed"
-	MsgModelCardSwitching    MsgKey = "model_card_switching"
-	MsgModelCardSwitched     MsgKey = "model_card_switched"
-	MsgModelCardSwitchFailed MsgKey = "model_card_switch_failed"
-	MsgModelNotSupported     MsgKey = "model_not_supported"
+	MsgModelCurrent            MsgKey = "model_current"
+	MsgModelProjectDefault     MsgKey = "model_project_default"
+	MsgModelChanged            MsgKey = "model_changed"
+	MsgModelChangeFailed       MsgKey = "model_change_failed"
+	MsgModelCardSwitching      MsgKey = "model_card_switching"
+	MsgModelCardSwitched       MsgKey = "model_card_switched"
+	MsgModelCardSwitchFailed   MsgKey = "model_card_switch_failed"
+	MsgModelReset              MsgKey = "model_reset"
+	MsgModelResetDefaultEmpty  MsgKey = "model_reset_default_empty"
+	MsgModelDefaultShort       MsgKey = "model_default_short"
+	MsgModelNotSupported       MsgKey = "model_not_supported"
 	MsgReasoningCurrent      MsgKey = "reasoning_current"
 	MsgReasoningChanged      MsgKey = "reasoning_changed"
 	MsgReasoningNotSupported MsgKey = "reasoning_not_supported"
@@ -2203,18 +2207,46 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "%d%% restante",
 	},
 	MsgModelCurrent: {
-		LangEnglish:            "Current model: %s",
-		LangChinese:            "当前模型: %s",
-		LangTraditionalChinese: "當前模型: %s",
-		LangJapanese:           "現在のモデル: %s",
-		LangSpanish:            "Modelo actual: %s",
+		LangEnglish:            "Current model (this conversation): %s",
+		LangChinese:            "当前模型（本会话）: %s",
+		LangTraditionalChinese: "當前模型（本會話）: %s",
+		LangJapanese:           "現在のモデル（この会話）: %s",
+		LangSpanish:            "Modelo actual (esta conversación): %s",
+	},
+	MsgModelProjectDefault: {
+		LangEnglish:            "Project default: %s",
+		LangChinese:            "项目默认: %s",
+		LangTraditionalChinese: "專案預設: %s",
+		LangJapanese:           "プロジェクト既定: %s",
+		LangSpanish:            "Predeterminado del proyecto: %s",
 	},
 	MsgModelChanged: {
-		LangEnglish:            "Model switched to `%s`. New sessions will use this model.",
-		LangChinese:            "模型已切换为 `%s`，新会话将使用此模型。",
-		LangTraditionalChinese: "模型已切換為 `%s`，新會話將使用此模型。",
-		LangJapanese:           "モデルを `%s` に切り替えました。新しいセッションで使用されます。",
-		LangSpanish:            "Modelo cambiado a `%s`. Las nuevas sesiones usarán este modelo.",
+		LangEnglish:            "This conversation's model is now `%s`. It takes effect on the next turn.",
+		LangChinese:            "本会话模型已切换为 `%s`，将于下一轮对话生效。",
+		LangTraditionalChinese: "本會話模型已切換為 `%s`，將於下一輪對話生效。",
+		LangJapanese:           "この会話のモデルを `%s` に切り替えました。次のターンから有効です。",
+		LangSpanish:            "El modelo de esta conversación es ahora `%s`. Se aplica en el próximo turno.",
+	},
+	MsgModelReset: {
+		LangEnglish:            "Cleared this conversation's model override. Next turn uses default: `%s`.",
+		LangChinese:            "已清除本会话模型设置，下一轮将使用默认: `%s`。",
+		LangTraditionalChinese: "已清除本會話模型設定，下一輪將使用預設: `%s`。",
+		LangJapanese:           "この会話のモデル上書きを解除しました。次のターンは既定 `%s` を使います。",
+		LangSpanish:            "Se borró el modelo de esta conversación. El próximo turno usa el predeterminado: `%s`.",
+	},
+	MsgModelResetDefaultEmpty: {
+		LangEnglish:            "Cleared this conversation's model override. Next turn uses the agent default.",
+		LangChinese:            "已清除本会话模型设置，下一轮将使用 Agent 默认模型。",
+		LangTraditionalChinese: "已清除本會話模型設定，下一輪將使用 Agent 預設模型。",
+		LangJapanese:           "この会話のモデル上書きを解除しました。次のターンはエージェント既定を使います。",
+		LangSpanish:            "Se borró el modelo de esta conversación. El próximo turno usa el predeterminado del agente.",
+	},
+	MsgModelDefaultShort: {
+		LangEnglish:            "(agent default)",
+		LangChinese:            "（Agent 默认）",
+		LangTraditionalChinese: "（Agent 預設）",
+		LangJapanese:           "（エージェント既定）",
+		LangSpanish:            "(predeterminado del agente)",
 	},
 	MsgModelChangeFailed: {
 		LangEnglish:            "❌ Failed to change model: %v",
@@ -2231,11 +2263,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Cambiando el modelo a `%s`...",
 	},
 	MsgModelCardSwitched: {
-		LangEnglish:            "Model switched to `%s`.",
-		LangChinese:            "模型已切换为 `%s`。",
-		LangTraditionalChinese: "模型已切換為 `%s`。",
-		LangJapanese:           "モデルを `%s` に切り替えました。",
-		LangSpanish:            "Modelo cambiado a `%s`.",
+		LangEnglish:            "This conversation's model is now `%s` (next turn).",
+		LangChinese:            "本会话模型已切换为 `%s`（下一轮生效）。",
+		LangTraditionalChinese: "本會話模型已切換為 `%s`（下一輪生效）。",
+		LangJapanese:           "この会話のモデルを `%s` に切り替えました（次ターンから）。",
+		LangSpanish:            "Modelo de esta conversación: `%s` (próximo turno).",
 	},
 	MsgModelCardSwitchFailed: {
 		LangEnglish:            "Failed to switch model: %v",
@@ -2470,11 +2502,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Modelos disponibles:\n",
 	},
 	MsgModelUsage: {
-		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`",
-		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`",
-		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`",
-		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`",
-		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`",
+		LangEnglish:            "Usage: `/model switch <number|name>` (this conversation only) · `/model reset`",
+		LangChinese:            "用法: `/model switch <序号|模型名>`（仅本会话）· `/model reset`",
+		LangTraditionalChinese: "用法: `/model switch <序號|模型名>`（僅本會話）· `/model reset`",
+		LangJapanese:           "使い方: `/model switch <番号|名前>`（この会話のみ）· `/model reset`",
+		LangSpanish:            "Uso: `/model switch <número|nombre>` (solo esta conversación) · `/model reset`",
 	},
 	MsgReasoningDefault: {
 		LangEnglish:            "Current reasoning effort: (not set, using Codex default)\n",
