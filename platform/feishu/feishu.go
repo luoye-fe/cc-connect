@@ -1681,12 +1681,10 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 		})
 
 	case "interactive":
-		// Main inbound path: interactive cards used to fall through to
-		// "unsupported". Resolve via the shared helper so quote chain,
-		// merge_forward, and this path stay in sync; parse upgrades only
-		// need extractInteractiveCardText.
-		text := p.resolveInteractiveCardText(messageID, content)
-		if strings.TrimSpace(text) == "" {
+		// Main inbound path: resolve text + images via raw_card_content when
+		// possible. Quote chain / merge_forward share resolveInteractiveCard.
+		text, cardImages := p.resolveInteractiveCard(messageID, content)
+		if strings.TrimSpace(text) == "" && len(cardImages) == 0 {
 			slog.Debug(p.tag()+": interactive card produced no content", "message_id", messageID)
 			return
 		}
@@ -1694,7 +1692,8 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 			SessionKey: sessionKey, Platform: p.platformName,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
-			Content: text, ExtraContent: quoted.text, Images: quoted.images,
+			Content: text, ExtraContent: quoted.text,
+			Images:            append(append([]core.ImageAttachment{}, quoted.images...), cardImages...),
 			ReplyCtx:          rctx,
 			UserMessageTimeMs: createTimeMs,
 		})
@@ -2044,9 +2043,11 @@ func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *ch
 			}
 		}
 	case "interactive":
-		// Content is already fetched with raw_card_content; parse only (no
-		// re-fetch). messageID empty disables the raw fallback in resolve.
-		text = p.resolveInteractiveCardText("", content)
+		// Content is already raw_card_content; pass messageID so card images
+		// can be downloaded (isRawCardContent skips a redundant re-fetch).
+		var cardImages []core.ImageAttachment
+		text, cardImages = p.resolveInteractiveCard(messageID, content)
+		images = append(images, cardImages...)
 	default:
 		text = fmt.Sprintf("[%s]", item.MsgType)
 	}
@@ -2223,8 +2224,8 @@ func extractPostPlainText(content string) string {
 // readable text.
 const interactiveCardPlaceholder = "[interactive card]"
 
-// resolveInteractiveCardText is the single call-site entry for turning a Feishu
-// interactive card into agent-readable text.
+// resolveInteractiveCard is the single call-site entry for turning a Feishu
+// interactive card into agent-readable text plus downloaded images.
 //
 // Strategy: when messageID is available, always load raw_card_content first.
 // Event bodies and default Get responses are simplified (often just title +
@@ -2233,25 +2234,48 @@ const interactiveCardPlaceholder = "[interactive card]"
 // raw_card wrapper ({"json_card":...}), e.g. quote-chain content that was
 // fetched with raw_card_content.
 //
-// Parse-quality upgrades should go into extractInteractiveCardText (and its
-// helpers). Callers (main inbound path, quote chain, merge_forward) must use
-// this function so they stay consistent.
-func (p *Platform) resolveInteractiveCardText(messageID, eventContent string) string {
+// Images are resolved from json_attachment.images (imageID → origin_key) and
+// legacy image_key fields, then downloaded via MessageResource.
+//
+// Parse-quality upgrades should go into extractInteractiveCardText /
+// extractInteractiveCardImageKeys. Callers (main inbound path, quote chain,
+// merge_forward) must use this function so they stay consistent.
+func (p *Platform) resolveInteractiveCard(messageID, eventContent string) (string, []core.ImageAttachment) {
+	body := eventContent
 	// Prefer full raw card whenever we can fetch by id.
 	if messageID != "" && !isRawCardContent(eventContent) {
 		if raw := p.fetchInteractiveCardRawContent(messageID); raw != "" {
-			if text := extractInteractiveCardText(raw); interactiveCardTextUseful(text) {
-				return text
+			rawText := extractInteractiveCardText(raw)
+			rawKeys := extractInteractiveCardImageKeys(raw)
+			if interactiveCardTextUseful(rawText) || len(rawKeys) > 0 {
+				body = raw
+			} else {
+				slog.Debug(p.tag()+": raw interactive card parse unusable, falling back to event content",
+					"message_id", messageID)
 			}
-			// Raw returned but unusable — fall through to event body.
-			slog.Debug(p.tag()+": raw interactive card parse unusable, falling back to event content",
-				"message_id", messageID)
 		}
 	}
-	if text := extractInteractiveCardText(eventContent); strings.TrimSpace(text) != "" {
-		return text
+
+	text := extractInteractiveCardText(body)
+	if strings.TrimSpace(text) == "" {
+		text = interactiveCardPlaceholder
 	}
-	return interactiveCardPlaceholder
+
+	keys := extractInteractiveCardImageKeys(body)
+	// If raw body had no resolvable keys, try the event payload (simplified
+	// form often still carries a direct image_key).
+	if len(keys) == 0 && body != eventContent {
+		keys = extractInteractiveCardImageKeys(eventContent)
+	}
+	images := p.downloadInteractiveCardImages(messageID, keys)
+	return text, images
+}
+
+// resolveInteractiveCardText is a text-only wrapper around resolveInteractiveCard
+// for call sites / tests that do not need image bytes.
+func (p *Platform) resolveInteractiveCardText(messageID, eventContent string) string {
+	text, _ := p.resolveInteractiveCard(messageID, eventContent)
+	return text
 }
 
 func interactiveCardTextUseful(text string) bool {
@@ -2298,6 +2322,171 @@ func (p *Platform) fetchInteractiveCardRawContent(messageID string) string {
 		return ""
 	}
 	return resp.Data.Items[0].Body.Content
+}
+
+// extractInteractiveCardImageKeys returns downloadable image file keys in card
+// display order when possible.
+//
+// Sources:
+//   - raw_card json_attachment.images: imageID → origin_key (schema 2.0)
+//   - img/image elements: property.imageID (mapped), property.image_key, image_key
+//   - legacy simplified elements: {"tag":"img","image_key":"..."}
+func extractInteractiveCardImageKeys(content string) []string {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+
+	var wrapper struct {
+		JsonCard       string `json:"json_card"`
+		JsonAttachment struct {
+			Images map[string]struct {
+				OriginKey string `json:"origin_key"`
+			} `json:"images"`
+		} `json:"json_attachment"`
+	}
+	attachmentByID := make(map[string]string)
+	cardJSON := content
+	if json.Unmarshal([]byte(content), &wrapper) == nil {
+		if wrapper.JsonCard != "" {
+			cardJSON = wrapper.JsonCard
+		}
+		for id, img := range wrapper.JsonAttachment.Images {
+			if k := strings.TrimSpace(img.OriginKey); k != "" {
+				attachmentByID[id] = k
+			}
+		}
+	}
+
+	var keys []string
+	seen := make(map[string]struct{})
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+
+	var card map[string]json.RawMessage
+	if json.Unmarshal([]byte(cardJSON), &card) == nil {
+		if raw, ok := card["body"]; ok {
+			var body struct {
+				Elements []json.RawMessage `json:"elements"`
+				Property struct {
+					Elements []json.RawMessage `json:"elements"`
+				} `json:"property"`
+			}
+			if json.Unmarshal(raw, &body) == nil {
+				if len(body.Property.Elements) > 0 {
+					collectCardImageKeysFromElements(body.Property.Elements, attachmentByID, add)
+				} else if len(body.Elements) > 0 {
+					collectCardImageKeysFromElements(body.Elements, attachmentByID, add)
+				}
+			}
+		}
+		if raw, ok := card["elements"]; ok {
+			var nested [][]json.RawMessage
+			if json.Unmarshal(raw, &nested) == nil && len(nested) > 0 {
+				for _, row := range nested {
+					collectCardImageKeysFromElements(row, attachmentByID, add)
+				}
+			} else {
+				var flat []json.RawMessage
+				if json.Unmarshal(raw, &flat) == nil {
+					collectCardImageKeysFromElements(flat, attachmentByID, add)
+				}
+			}
+		}
+	}
+
+	// Attachment keys not referenced by body img tags (still part of the card).
+	// Append after ordered refs so layout order is preserved first.
+	for _, origin := range attachmentByID {
+		add(origin)
+	}
+
+	return keys
+}
+
+func collectCardImageKeysFromElements(elements []json.RawMessage, attachmentByID map[string]string, add func(string)) {
+	for _, raw := range elements {
+		var elem struct {
+			Tag      string `json:"tag"`
+			ImageKey string `json:"image_key"`
+			Property struct {
+				ImageKey     string            `json:"image_key"`
+				ImgKey       string            `json:"img_key"`
+				ImageID      string            `json:"imageID"`
+				ImageId      string            `json:"image_id"`
+				Elements     []json.RawMessage `json:"elements"`
+				I18nElements json.RawMessage   `json:"i18nElements"`
+			} `json:"property"`
+		}
+		if json.Unmarshal(raw, &elem) != nil {
+			continue
+		}
+		switch elem.Tag {
+		case "img", "image":
+			if elem.ImageKey != "" {
+				add(elem.ImageKey)
+			}
+			if elem.Property.ImageKey != "" {
+				add(elem.Property.ImageKey)
+			}
+			if elem.Property.ImgKey != "" {
+				add(elem.Property.ImgKey)
+			}
+			for _, id := range []string{elem.Property.ImageID, elem.Property.ImageId} {
+				if id == "" {
+					continue
+				}
+				if origin, ok := attachmentByID[id]; ok {
+					add(origin)
+				}
+			}
+		}
+		if len(elem.Property.Elements) > 0 {
+			collectCardImageKeysFromElements(elem.Property.Elements, attachmentByID, add)
+		}
+		if len(elem.Property.I18nElements) > 0 {
+			var locales map[string][]json.RawMessage
+			if json.Unmarshal(elem.Property.I18nElements, &locales) == nil {
+				for _, key := range []string{"zh_cn", "zh_hk", "zh_tw", "en_us", "ja_jp"} {
+					if els, ok := locales[key]; ok && len(els) > 0 {
+						collectCardImageKeysFromElements(els, attachmentByID, add)
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+// downloadInteractiveCardImages fetches each image key as a MessageResource.
+// Failures are logged and skipped so text still reaches the agent.
+func (p *Platform) downloadInteractiveCardImages(messageID string, keys []string) []core.ImageAttachment {
+	if messageID == "" || p.client == nil || len(keys) == 0 {
+		return nil
+	}
+	var images []core.ImageAttachment
+	for _, key := range keys {
+		data, mimeType, err := p.downloadImage(messageID, key)
+		if err != nil {
+			slog.Warn(p.tag()+": download interactive card image failed",
+				"message_id", messageID, "key", key, "error", err)
+			continue
+		}
+		images = append(images, core.ImageAttachment{MimeType: mimeType, Data: data})
+	}
+	if len(images) > 0 {
+		slog.Info(p.tag()+": interactive card images downloaded",
+			"message_id", messageID, "count", len(images), "keys", len(keys))
+	}
+	return images
 }
 
 // extractInteractiveCardText extracts readable text from a Feishu interactive card JSON.
@@ -2837,10 +3026,11 @@ func (p *Platform) formatMergeForwardTree(parentID string, childrenMap map[strin
 			p.formatMergeForwardTree(msgID, childrenMap, nameMap, sb, images, files, depth+1)
 
 		case "interactive":
-			cardText := p.resolveInteractiveCardText(msgID, content)
+			cardText, cardImages := p.resolveInteractiveCard(msgID, content)
 			if cardText == "" {
 				cardText = interactiveCardPlaceholder
 			}
+			*images = append(*images, cardImages...)
 			sb.WriteString(fmt.Sprintf("%s[%s] %s:\n", indent, ts, senderName))
 			for _, line := range strings.Split(cardText, "\n") {
 				sb.WriteString(fmt.Sprintf("%s    %s\n", indent, line))

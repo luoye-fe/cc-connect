@@ -2153,6 +2153,221 @@ func TestExtractInteractiveCardText_Schema20HeaderAndI18n(t *testing.T) {
 	}
 }
 
+func TestExtractInteractiveCardImageKeys_RawAttachmentAndLegacy(t *testing.T) {
+	// Schema 2.0 body imageID maps through json_attachment.images to origin_key.
+	// A second attachment-only image is also returned.
+	inner := `{
+		"schema":"2.0",
+		"body":{"tag":"body","property":{"elements":[
+			{"tag":"img","property":{"imageID":"4"}},
+			{"tag":"plain_text","property":{"content":"caption"}}
+		]}}
+	}`
+	wrapper, err := json.Marshal(map[string]any{
+		"json_card": inner,
+		"json_attachment": map[string]any{
+			"images": map[string]any{
+				"4":  map[string]string{"origin_key": "img_body_first"},
+				"21": map[string]string{"origin_key": "img_attachment_extra"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := extractInteractiveCardImageKeys(string(wrapper))
+	if len(keys) < 2 {
+		t.Fatalf("keys = %v, want at least 2", keys)
+	}
+	if keys[0] != "img_body_first" {
+		t.Fatalf("first key = %q, want body image order", keys[0])
+	}
+	foundExtra := false
+	for _, k := range keys {
+		if k == "img_attachment_extra" {
+			foundExtra = true
+		}
+	}
+	if !foundExtra {
+		t.Fatalf("missing attachment-only image key in %v", keys)
+	}
+
+	// Legacy simplified event body.
+	legacy := `{"title":"t","elements":[[{"tag":"img","image_key":"img_legacy_1"},{"tag":"text","text":"x"}]]}`
+	legacyKeys := extractInteractiveCardImageKeys(legacy)
+	if len(legacyKeys) != 1 || legacyKeys[0] != "img_legacy_1" {
+		t.Fatalf("legacy keys = %v", legacyKeys)
+	}
+}
+
+func TestResolveInteractiveCard_DownloadsImages(t *testing.T) {
+	const messageID = "om_card_with_imgs"
+	const imgKey = "img_v3_card_test"
+	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 1, 2, 3}
+
+	rawCard := `{"schema":"2.0","body":{"tag":"body","property":{"elements":[
+		{"tag":"plain_text","property":{"content":"see screenshot"}},
+		{"tag":"img","property":{"imageID":"1"}}
+	]}}}`
+	bodyContent, _ := json.Marshal(map[string]any{
+		"json_card": rawCard,
+		"json_attachment": map[string]any{
+			"images": map[string]any{
+				"1": map[string]string{"origin_key": imgKey},
+			},
+		},
+	})
+	// Simplified event — must still prefer raw and download real key.
+	eventContent := `{"title":"t","elements":[[{"tag":"img","image_key":"img_simplified"},{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(t, w, map[string]any{
+				"code": 0, "msg": "success", "expire": 7200,
+				"tenant_access_token": "tenant-token",
+			})
+		case r.URL.Path == "/open-apis/im/v1/messages/"+messageID:
+			if r.URL.Query().Get("card_msg_content_type") != "raw_card_content" {
+				t.Fatalf("expected raw_card_content query")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(t, w, map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"body": map[string]any{"content": string(bodyContent)}},
+					},
+				},
+			})
+		case r.URL.Path == "/open-apis/im/v1/messages/"+messageID+"/resources/"+imgKey:
+			if r.URL.Query().Get("type") != "image" {
+				t.Fatalf("resource type = %q", r.URL.Query().Get("type"))
+			}
+			w.Header().Set("Content-Type", "image/png")
+			if _, err := w.Write(png); err != nil {
+				t.Fatalf("write image: %v", err)
+			}
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	p := &Platform{
+		platformName: "feishu",
+		domain:       srv.URL,
+		appID:        "cli_test",
+		appSecret:    "secret",
+		client: lark.NewClient("cli_test", "secret",
+			lark.WithOpenBaseUrl(srv.URL),
+			lark.WithHttpClient(srv.Client()),
+		),
+	}
+
+	text, images := p.resolveInteractiveCard(messageID, eventContent)
+	if !strings.Contains(text, "see screenshot") {
+		t.Fatalf("text = %q, want raw body text", text)
+	}
+	if strings.Contains(text, "请升级至最新版本客户端") {
+		t.Fatalf("should not keep simplified fallback: %q", text)
+	}
+	if len(images) != 1 {
+		t.Fatalf("images = %d, want 1", len(images))
+	}
+	if string(images[0].Data) != string(png) {
+		t.Fatalf("image bytes mismatch, got %d bytes mime=%s", len(images[0].Data), images[0].MimeType)
+	}
+}
+
+func TestDispatchMessage_InteractiveWithImages(t *testing.T) {
+	const messageID = "om_interactive_imgs"
+	const imgKey = "img_v3_dispatch_card"
+	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 9, 8, 7}
+
+	rawCard := `{"body":{"elements":[{"tag":"markdown","content":"card with pic"},{"tag":"img","property":{"imageID":"9"}}]}}`
+	bodyContent, _ := json.Marshal(map[string]any{
+		"json_card": rawCard,
+		"json_attachment": map[string]any{
+			"images": map[string]any{"9": map[string]string{"origin_key": imgKey}},
+		},
+	})
+
+	got := make(chan *core.Message, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(t, w, map[string]any{
+				"code": 0, "msg": "success", "expire": 7200,
+				"tenant_access_token": "tenant-token",
+			})
+		case r.URL.Path == "/open-apis/im/v1/messages/"+messageID:
+			w.Header().Set("Content-Type", "application/json")
+			writeJSON(t, w, map[string]any{
+				"code": 0, "msg": "success",
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"body": map[string]any{"content": string(bodyContent)}},
+					},
+				},
+			})
+		case r.URL.Path == "/open-apis/im/v1/messages/"+messageID+"/resources/"+imgKey:
+			w.Header().Set("Content-Type", "image/png")
+			if _, err := w.Write(png); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	p := &Platform{
+		platformName: "feishu",
+		domain:       srv.URL,
+		appID:        "cli_test",
+		appSecret:    "secret",
+		client: lark.NewClient("cli_test", "secret",
+			lark.WithOpenBaseUrl(srv.URL),
+			lark.WithHttpClient(srv.Client()),
+		),
+		handler: func(_ core.Platform, msg *core.Message) {
+			got <- msg
+		},
+	}
+
+	p.dispatchMessage(
+		context.Background(),
+		"interactive",
+		`{"title":"x","elements":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}`,
+		nil,
+		messageID,
+		"feishu:oc_chat:ou_user",
+		"",
+		"",
+		replyContext{messageID: messageID, sessionKey: "feishu:oc_chat:ou_user"},
+		"",
+		0,
+	)
+
+	select {
+	case msg := <-got:
+		if !strings.Contains(msg.Content, "card with pic") {
+			t.Fatalf("Content = %q", msg.Content)
+		}
+		if len(msg.Images) != 1 {
+			t.Fatalf("Images = %d, want 1", len(msg.Images))
+		}
+		if string(msg.Images[0].Data) != string(png) {
+			t.Fatalf("image data mismatch")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for interactive+image dispatch")
+	}
+}
+
 func TestDispatchMessage_InteractiveMainPath(t *testing.T) {
 	// Without messageID fetch client: empty messageID would not apply; here we
 	// pass messageID but no client so raw fetch fails and event content is used.
