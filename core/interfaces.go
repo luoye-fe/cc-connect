@@ -405,6 +405,21 @@ type Agent interface {
 	Stop() error
 }
 
+// StartSessionOptions configures a single StartSessionWithOptions call.
+// Zero fields mean "use the agent/provider default".
+type StartSessionOptions struct {
+	// Model overrides the agent/provider default for this start only.
+	// Empty keeps the agent default. Used for per-SessionKey model switching.
+	Model string
+}
+
+// SessionStarterWithOptions is an optional Agent capability for per-call
+// StartSession configuration (e.g. per-SessionKey model) without mutating
+// shared agent state used by concurrent sessions.
+type SessionStarterWithOptions interface {
+	StartSessionWithOptions(ctx context.Context, sessionID string, opts StartSessionOptions) (AgentSession, error)
+}
+
 // AgentSession represents a running interactive agent session with a persistent process.
 type AgentSession interface {
 	// Send sends a user message (with optional images and files) to the running
@@ -476,7 +491,9 @@ type MemoryFileProvider interface {
 }
 
 // ModelSwitcher is an optional interface for agents that support runtime model switching.
-// Model changes take effect on the next session (existing sessions keep their model).
+// Project/default model changes via SetModel take effect on the next session
+// (existing live processes keep their model). Per-conversation overrides live on
+// Session.ModelOverride and are applied via SessionStarterWithOptions.
 type ModelSwitcher interface {
 	SetModel(model string)
 	GetModel() string

@@ -34,6 +34,11 @@ func mapSessionUpdate(sessionID string, params json.RawMessage) []core.Event {
 	switch head.SessionUpdate {
 	case "agent_message_chunk":
 		return mapAgentMessageChunk(sid, wrap.Update)
+	case "agent_thought_chunk", "agent_thinking_chunk", "reasoning_chunk", "reasoning", "thinking":
+		// Grok Build and other ACP agents stream chain-of-thought as
+		// agent_thought_chunk. Map to EventThinking so it is not mixed into
+		// the final assistant text (and so display.thinking_messages applies).
+		return mapAgentThoughtChunk(sid, wrap.Update)
 	case "tool_call":
 		return mapToolCall(sid, wrap.Update)
 	case "tool_call_update":
@@ -49,14 +54,22 @@ func mapSessionUpdate(sessionID string, params json.RawMessage) []core.Event {
 	}
 }
 
-// mapAgentMessageChunk handles agent_message_chunk and user_message_chunk updates.
-// It supports multiple JSON formats for broader vendor compatibility:
-// - Standard ACP: {"content": {"type": "text", "text": "..."}}
-// - Alternative: {"content": {"text": "..."}} (type omitted)
-// - Alternative: {"text": "..."} (top-level text field)
-// - Alternative: {"content": "..."} (content as string)
-func mapAgentMessageChunk(sessionID string, update json.RawMessage) []core.Event {
-	// Try standard ACP format first
+// mapAgentThoughtChunk maps ACP thought/reasoning stream chunks to EventThinking.
+// Supports the same content shapes as agent_message_chunk for vendor compatibility.
+func mapAgentThoughtChunk(sessionID string, update json.RawMessage) []core.Event {
+	text := extractACPChunkText(update)
+	if text == "" {
+		return nil
+	}
+	return []core.Event{{
+		Type:      core.EventThinking,
+		Content:   text,
+		SessionID: sessionID,
+	}}
+}
+
+// extractACPChunkText pulls human-readable text from common ACP content encodings.
+func extractACPChunkText(update json.RawMessage) string {
 	var u struct {
 		Content struct {
 			Type string `json:"type"`
@@ -64,56 +77,49 @@ func mapAgentMessageChunk(sessionID string, update json.RawMessage) []core.Event
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(update, &u); err == nil && u.Content.Text != "" {
-		return []core.Event{{
-			Type:      core.EventText,
-			Content:   u.Content.Text,
-			SessionID: sessionID,
-		}}
+		return u.Content.Text
 	}
-
-	// Try alternative format: content.text without type field
 	var alt1 struct {
 		Content struct {
 			Text string `json:"text"`
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(update, &alt1); err == nil && alt1.Content.Text != "" {
-		return []core.Event{{
-			Type:      core.EventText,
-			Content:   alt1.Content.Text,
-			SessionID: sessionID,
-		}}
+		return alt1.Content.Text
 	}
-
-	// Try alternative format: top-level text field
 	var alt2 struct {
 		Text string `json:"text"`
 	}
 	if err := json.Unmarshal(update, &alt2); err == nil && alt2.Text != "" {
-		return []core.Event{{
-			Type:      core.EventText,
-			Content:   alt2.Text,
-			SessionID: sessionID,
-		}}
+		return alt2.Text
 	}
-
-	// Try alternative format: content as string
 	var alt3 struct {
 		Content string `json:"content"`
 	}
 	if err := json.Unmarshal(update, &alt3); err == nil && alt3.Content != "" {
-		return []core.Event{{
-			Type:      core.EventText,
-			Content:   alt3.Content,
-			SessionID: sessionID,
-		}}
+		return alt3.Content
 	}
-
-	// Log unknown format for debugging
-	slog.Debug("acp: mapAgentMessageChunk: unknown format", "update", string(update))
-	return nil
+	return ""
 }
 
+// mapAgentMessageChunk handles agent_message_chunk and user_message_chunk updates.
+// It supports multiple JSON formats for broader vendor compatibility:
+// - Standard ACP: {"content": {"type": "text", "text": "..."}}
+// - Alternative: {"content": {"text": "..."}} (type omitted)
+// - Alternative: {"text": "..."} (top-level text field)
+// - Alternative: {"content": "..."} (content as string)
+func mapAgentMessageChunk(sessionID string, update json.RawMessage) []core.Event {
+	text := extractACPChunkText(update)
+	if text == "" {
+		slog.Debug("acp: mapAgentMessageChunk: unknown format", "update", string(update))
+		return nil
+	}
+	return []core.Event{{
+		Type:      core.EventText,
+		Content:   text,
+		SessionID: sessionID,
+	}}
+}
 func mapToolCall(sessionID string, update json.RawMessage) []core.Event {
 	var u struct {
 		ToolCallID string          `json:"toolCallId"`
@@ -231,30 +237,10 @@ func extractToolCallContentText(blocks []struct {
 // that still carry human-readable text). Never guesses auth or tool semantics.
 func mapSessionUpdateFallback(sessionID string, kind string, update json.RawMessage) []core.Event {
 	// Some agents may send reasoning as a dedicated discriminator; map to EventThinking.
+	// Prefer the first-class switch in mapSessionUpdate; keep these for casing variants.
 	switch strings.ToLower(kind) {
-	case "reasoning", "reasoning_chunk", "thinking", "agent_thinking_chunk":
-		var u struct {
-			Content struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(update, &u) != nil {
-			return nil
-		}
-		t := u.Content.Text
-		if t == "" {
-			t = u.Text
-		}
-		if t == "" {
-			return nil
-		}
-		return []core.Event{{
-			Type:      core.EventThinking,
-			Content:   t,
-			SessionID: sessionID,
-		}}
+	case "reasoning", "reasoning_chunk", "thinking", "agent_thinking_chunk", "agent_thought_chunk":
+		return mapAgentThoughtChunk(sessionID, update)
 	case "message", "message_chunk", "text", "response":
 		// Common vendor extensions for text output
 		var u struct {

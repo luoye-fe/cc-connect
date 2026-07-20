@@ -490,6 +490,12 @@ func validateSessionIDInProject(homeDir, workDir, sessionID string) bool {
 
 // StartSession creates a persistent interactive Claude Code session.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.StartSessionWithOptions(ctx, sessionID, core.StartSessionOptions{})
+}
+
+// StartSessionWithOptions starts or resumes Claude Code. opts.Model overrides
+// agent/provider default for this process only (per-SessionKey model switching).
+func (a *Agent) StartSessionWithOptions(ctx context.Context, sessionID string, opts core.StartSessionOptions) (core.AgentSession, error) {
 	a.mu.Lock()
 	tools := make([]string, len(a.allowedTools))
 	copy(tools, a.allowedTools)
@@ -511,6 +517,9 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		if m := a.providers[activeIdx].Model; m != "" {
 			model = m
 		}
+	}
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		model = m
 	}
 	slog.Debug("claudecode: StartSession provider state",
 		"activeIdx", activeIdx,

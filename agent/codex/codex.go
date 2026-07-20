@@ -303,9 +303,8 @@ func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
 	if baseURL == "" {
 		baseURL = "https://api.openai.com"
 	}
-	baseURL = strings.TrimRight(baseURL, "/")
 
-	req, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/v1/models", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", joinOpenAIModelsURL(baseURL), nil)
 	if err != nil {
 		return nil
 	}
@@ -338,6 +337,20 @@ func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
 	}
 	sort.Slice(models, func(i, j int) bool { return models[i].Name < models[j].Name })
 	return models
+}
+
+// joinOpenAIModelsURL builds GET .../models for an OpenAI-compatible base URL.
+// SDK roots already end in /v1 (or /v1beta); host-only bases get /v1/models.
+func joinOpenAIModelsURL(baseURL string) string {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		return "https://api.openai.com/v1/models"
+	}
+	lower := strings.ToLower(baseURL)
+	if strings.HasSuffix(lower, "/v1") || strings.HasSuffix(lower, "/v1beta") {
+		return baseURL + "/models"
+	}
+	return baseURL + "/v1/models"
 }
 
 func readCodexCachedModels() []core.ModelOption {
@@ -462,6 +475,12 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.StartSessionWithOptions(ctx, sessionID, core.StartSessionOptions{})
+}
+
+// StartSessionWithOptions starts or resumes a Codex process. opts.Model overrides
+// agent/provider default for this process only (per-SessionKey model switching).
+func (a *Agent) StartSessionWithOptions(ctx context.Context, sessionID string, opts core.StartSessionOptions) (core.AgentSession, error) {
 	a.mu.Lock()
 	mode := a.mode
 	model := a.model
@@ -490,6 +509,10 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 	provName, provAPIKey, provWireAPI, provHeaders := a.activeProviderCodexConfig()
 	a.mu.Unlock()
+
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		model = m
+	}
 
 	if provName != "" {
 		if err := ensureCodexProviderConfig(codexHome, provName, baseURL, provWireAPI, provHeaders); err != nil {

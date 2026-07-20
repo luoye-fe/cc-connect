@@ -359,6 +359,11 @@ func normalizeProgressAgentLabel(name string) string {
 	}
 }
 
+// Active reports whether the writer can accept in-place progress updates.
+func (w *compactProgressWriter) Active() bool {
+	return w != nil && w.enabled && !w.failed
+}
+
 // Append appends one progress item and updates the in-place message.
 // Returns true when compact rendering handled this item; false means caller
 // should fallback to legacy per-event send.
@@ -410,8 +415,30 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 
 	switch w.style {
 	case progressStyleCard:
-		w.items = append(w.items, item)
-		w.entries = append(w.entries, fallback)
+		// Coalesce consecutive thinking updates into a single card entry.
+		// Token-streamed agents (e.g. Grok ACP agent_thought_chunk) would
+		// otherwise produce one "💭 word" line per token in the Reasoning panel.
+		if kind == ProgressEntryThinking && len(w.items) > 0 && w.items[len(w.items)-1].Kind == ProgressEntryThinking {
+			last := &w.items[len(w.items)-1]
+			if strings.HasPrefix(text, last.Text) {
+				// Full snapshot of accumulated thought so far.
+				last.Text = text
+			} else {
+				// Delta token / fragment — append.
+				last.Text = last.Text + text
+			}
+			if len(w.entries) > 0 {
+				// Keep plain-text fallback line in sync with the item text.
+				if w.transform != nil {
+					w.entries[len(w.entries)-1] = w.transform(last.Text)
+				} else {
+					w.entries[len(w.entries)-1] = last.Text
+				}
+			}
+		} else {
+			w.items = append(w.items, item)
+			w.entries = append(w.entries, fallback)
+		}
 		truncated := false
 		if w.maxEntries > 0 && len(w.items) > w.maxEntries {
 			w.items = w.items[len(w.items)-w.maxEntries:]

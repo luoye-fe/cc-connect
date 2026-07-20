@@ -29,8 +29,12 @@ type Session struct {
 	// `/provider switch` (the agent_session_id survives on disk while the
 	// in-memory active provider does not). Empty means "no explicit choice
 	// — use whatever the agent's default is".
-	ActiveProvider string         `json:"active_provider,omitempty"`
-	History        []HistoryEntry `json:"history"`
+	ActiveProvider string `json:"active_provider,omitempty"`
+	// ModelOverride is a per-SessionKey model from `/model switch`. It does not
+	// rewrite config.toml. Empty falls back to workspace override (if any) then
+	// the agent/provider default. Survives /new while SessionKey is unchanged.
+	ModelOverride string         `json:"model_override,omitempty"`
+	History       []HistoryEntry `json:"history"`
 	CreatedAt      time.Time      `json:"created_at"`
 	UpdatedAt      time.Time      `json:"updated_at"`
 	// LastUserActivity records when a real user message was last received.
@@ -181,6 +185,25 @@ func (s *Session) GetActiveProvider() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ActiveProvider
+}
+
+// GetModelOverride returns the per-session model override, or empty if unset.
+func (s *Session) GetModelOverride() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ModelOverride
+}
+
+// SetModelOverride stores a per-session model id (empty clears the override).
+func (s *Session) SetModelOverride(model string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ModelOverride = strings.TrimSpace(model)
+}
+
+// ClearModelOverride removes the per-session model override.
+func (s *Session) ClearModelOverride() {
+	s.SetModelOverride("")
 }
 
 // SetAgentSessionID atomically sets the agent session ID and agent type.

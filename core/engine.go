@@ -58,6 +58,76 @@ func previewText(s string, maxRunes int) string {
 	return out
 }
 
+func hookExtraForSession(session *Session) map[string]any {
+	if session == nil {
+		return nil
+	}
+	extra := map[string]any{
+		"cc_session_id": session.ID,
+	}
+	if name := session.GetName(); name != "" {
+		extra["cc_session_name"] = name
+	}
+	if agentSessionID := session.GetAgentSessionID(); agentSessionID != "" {
+		extra["agent_session_id"] = agentSessionID
+	}
+	return extra
+}
+
+func hookExtraForSessionMessage(session *Session, msg *Message) map[string]any {
+	extra := hookExtraForSession(session)
+	if extra == nil {
+		extra = make(map[string]any)
+	}
+	if msg == nil {
+		return extra
+	}
+	if msg.MessageID != "" {
+		extra["message_id"] = msg.MessageID
+	}
+	if msg.ChannelID != "" {
+		extra["channel_id"] = msg.ChannelID
+	} else if channelID := effectiveChannelID(msg); channelID != "" {
+		extra["channel_id"] = channelID
+	}
+	if msg.ChannelKey != "" {
+		extra["channel_key"] = msg.ChannelKey
+	}
+	if msg.ChatName != "" {
+		extra["chat_name"] = msg.ChatName
+	}
+	if msg.UserMessageTimeMs != 0 {
+		extra["user_message_time_ms"] = msg.UserMessageTimeMs
+	}
+	if len(msg.Images) > 0 {
+		extra["has_images"] = true
+	}
+	if len(msg.Files) > 0 {
+		extra["has_files"] = true
+	}
+	if msg.Audio != nil {
+		extra["has_audio"] = true
+	}
+	if msg.Location != nil {
+		extra["has_location"] = true
+	}
+	if msg.FromVoice {
+		extra["from_voice"] = true
+	}
+	return extra
+}
+
+func hookExtraForSentMessage(session *Session, triggerMessageID string) map[string]any {
+	extra := hookExtraForSession(session)
+	if extra == nil {
+		extra = make(map[string]any)
+	}
+	if triggerMessageID != "" {
+		extra["trigger_message_id"] = triggerMessageID
+	}
+	return extra
+}
+
 const (
 	defaultThinkingMaxLen = 300
 	defaultToolMaxLen     = 500
@@ -360,6 +430,7 @@ type Engine struct {
 	configReloadFunc func() (*ConfigReloadResult, error)
 
 	hooks              *HookManager
+	preflight          *PreflightManager
 	cronScheduler      *CronScheduler
 	timerScheduler     *TimerScheduler
 	heartbeatScheduler *HeartbeatScheduler
@@ -838,6 +909,11 @@ func (e *Engine) reapIdleWorkspaces() {
 // SetHooks configures the lifecycle event hook manager.
 func (e *Engine) SetHooks(hm *HookManager) {
 	e.hooks = hm
+}
+
+// SetPreflight configures decision-capable preflight checks.
+func (e *Engine) SetPreflight(pm *PreflightManager) {
+	e.preflight = pm
 }
 
 // SetShell configures the shell binary, flag, and shell profile used for exec.
@@ -2736,6 +2812,38 @@ func (e *Engine) startMessageRecallMonitor(sessionKey string) context.CancelFunc
 	return cancel
 }
 
+func (e *Engine) evaluateMessagePreflight(msg *Message) PreflightDecision {
+	if e.preflight == nil {
+		return PreflightDecision{Decision: PreflightContinue}
+	}
+	extra := map[string]any{
+		"has_images":           len(msg.Images) > 0,
+		"has_files":            len(msg.Files) > 0,
+		"has_audio":            msg.Audio != nil,
+		"has_location":         msg.Location != nil,
+		"from_voice":           msg.FromVoice,
+		"user_message_time_ms": msg.UserMessageTimeMs,
+	}
+	if msg.ExtraContent != "" {
+		extra["has_extra_content"] = true
+	}
+	if msg.ChannelKey != "" {
+		extra["channel_key"] = msg.ChannelKey
+	}
+	return e.preflight.Evaluate(PreflightEvent{
+		Event:      PreflightEventMessage,
+		SessionKey: msg.SessionKey,
+		Platform:   msg.Platform,
+		MessageID:  msg.MessageID,
+		ChannelID:  effectiveChannelID(msg),
+		UserID:     msg.UserID,
+		UserName:   msg.UserName,
+		ChatName:   msg.ChatName,
+		Content:    msg.Content,
+		Extra:      extra,
+	})
+}
+
 func (e *Engine) handleMessage(p Platform, msg *Message) {
 	if msg.Recalled {
 		e.handleMessageRecall(p, msg)
@@ -2758,6 +2866,28 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		)
 	}
 
+	if decision := e.evaluateMessagePreflight(msg); decision.Decision != PreflightContinue {
+		slog.Info("message stopped by preflight",
+			"platform", msg.Platform,
+			"msg_id", msg.MessageID,
+			"session", msg.SessionKey,
+			"user", msg.UserName,
+			"decision", decision.Decision,
+			"code", decision.Code,
+			"reason", decision.Reason,
+		)
+		if decision.Decision == PreflightBlock {
+			reply := strings.TrimSpace(decision.Message)
+			if reply == "" {
+				reply = e.i18n.T(MsgPreflightBlocked)
+			}
+			e.reply(p, msg.ReplyCtx, reply)
+		}
+		return
+	}
+
+	_, hookSessions := e.sessionContextForKey(msg.SessionKey)
+	hookSession := hookSessions.GetOrCreateActive(msg.SessionKey)
 	e.hooks.Emit(HookEvent{
 		Event:      HookEventMessageReceived,
 		SessionKey: msg.SessionKey,
@@ -2765,6 +2895,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		UserID:     msg.UserID,
 		UserName:   msg.UserName,
 		Content:    msg.Content,
+		Extra:      hookExtraForSessionMessage(hookSession, msg),
 	})
 
 	// Voice message: transcribe to text first
@@ -3663,7 +3794,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	if agent != e.agent {
 		agentOverride = agent
 	}
-	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey)
+	state := e.getOrCreateInteractiveStateWithTrigger(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, msg)
 
 	// Set workspaceDir on the state for idle reaper identification
 	if workspaceDir != "" {
@@ -3933,6 +4064,10 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 // When agentOverride is non-nil it is used instead of e.agent to start the session.
 // ccSessionKey, when non-empty, is used for CC_SESSION_KEY env injection; otherwise sessionKey is used.
 func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string) *interactiveState {
+	return e.getOrCreateInteractiveStateWithTrigger(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, nil)
+}
+
+func (e *Engine) getOrCreateInteractiveStateWithTrigger(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, triggerMsg *Message) *interactiveState {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
 
@@ -4049,7 +4184,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	}
 	isResume := startSessionID != ""
 	startAt := time.Now()
-	agentSession, err := agent.StartSession(e.ctx, startSessionID)
+	agentSession, err := e.startAgentSession(agent, session, startSessionID)
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
@@ -4062,7 +4197,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			session.SetAgentSessionID("", agent.Name())
 			sessions.Save()
 			startAt = time.Now()
-			agentSession, err = agent.StartSession(e.ctx, "")
+			agentSession, err = e.startAgentSession(agent, session, "")
 			startElapsed = time.Since(startAt)
 			if err == nil {
 				slog.Info("fresh session started after resume failure",
@@ -4127,17 +4262,40 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 
 	slog.Info("session spawned", "session_key", sessionKey, "agent_session", session.GetAgentSessionID(), "is_resume", isResume, "elapsed", startElapsed)
 
+	startedExtra := hookExtraForSessionMessage(session, triggerMsg)
+	startedExtra["is_resume"] = isResume
 	e.hooks.Emit(HookEvent{
 		Event:      HookEventSessionStarted,
 		SessionKey: sessionKey,
 		Platform:   p.Name(),
-		Extra: map[string]any{
-			"agent_session_id": session.GetAgentSessionID(),
-			"is_resume":        isResume,
-		},
+		UserID:     triggerMessageUserID(triggerMsg),
+		UserName:   triggerMessageUserName(triggerMsg),
+		Content:    triggerMessageContent(triggerMsg),
+		Extra:      startedExtra,
 	})
 
 	return state
+}
+
+func triggerMessageUserID(msg *Message) string {
+	if msg == nil {
+		return ""
+	}
+	return msg.UserID
+}
+
+func triggerMessageUserName(msg *Message) string {
+	if msg == nil {
+		return ""
+	}
+	return msg.UserName
+}
+
+func triggerMessageContent(msg *Message) string {
+	if msg == nil {
+		return ""
+	}
+	return msg.Content
 }
 
 // cleanupInteractiveState removes the interactive state for the given session key
@@ -4677,6 +4835,80 @@ var agentErrorHandlers = []agentErrorHandler{
 	{"Session not found", MsgSessionNotFound},
 }
 
+// foldPendingAgentTextBeforeProcess handles text that arrived before a process
+// event (tool use / thinking display). Agentic ACP agents often emit
+// agent_message_chunk as mid-turn status narration ("I'll read the rules next").
+//
+// When a progress card is active, that narration is folded into the card as an
+// info entry and the stream_preview message is discarded — so it never becomes
+// a permanent standalone IM message. Without a progress card, behavior stays
+// the legacy freeze+detach (commit preview as permanent) path.
+func foldPendingAgentTextBeforeProcess(
+	sp *streamPreview,
+	cp *compactProgressWriter,
+	p Platform,
+	replyCtx any,
+	textParts []string,
+	segmentStart int,
+	silentHold bool,
+	infoMaxLen int,
+	sendWorkspace func(Platform, any, string),
+) (newSegmentStart int, newSilentHold bool) {
+	previewActive := sp.canPreview()
+	if len(textParts) <= segmentStart {
+		if previewActive && cp.Active() {
+			// No new text, but drop an empty/idle preview so tools own the card.
+			sp.discard()
+		} else if previewActive {
+			sp.freeze()
+			sp.detachPreview()
+		}
+		return segmentStart, silentHold
+	}
+
+	segment := strings.Join(textParts[segmentStart:], "")
+	newSegmentStart = len(textParts)
+	newSilentHold = false
+
+	if cp.Active() {
+		if strings.TrimSpace(segment) != "" {
+			preview := truncateIf(segment, infoMaxLen)
+			// Best-effort fold into progress; ignore failure (still avoid permanent msg).
+			_ = cp.AppendEvent(ProgressEntryInfo, preview, "", segment)
+		}
+		// Delete in-flight stream preview so status narration is not left in chat.
+		if previewActive || spHasPreviewHandle(sp) {
+			sp.discard()
+		}
+		return newSegmentStart, newSilentHold
+	}
+
+	// Legacy path: commit stream preview (or send raw) as a permanent message.
+	if !previewActive {
+		if strings.TrimSpace(segment) != "" {
+			for _, chunk := range splitMessage(segment, maxPlatformMessageLen) {
+				sendWorkspace(p, replyCtx, chunk)
+			}
+		}
+	}
+	sp.freeze()
+	if previewActive {
+		sp.detachPreview()
+	}
+	return newSegmentStart, newSilentHold
+}
+
+// spHasPreviewHandle reports whether streamPreview still holds a live message
+// handle even if canPreview() is false (e.g. degraded after partial failure).
+func spHasPreviewHandle(sp *streamPreview) bool {
+	if sp == nil {
+		return false
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.previewMsgID != nil
+}
+
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any) {
 	if msgID != "" {
 		state.mu.Lock()
@@ -4990,29 +5222,27 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if e.display.ThinkingMessages && event.Content != "" {
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
-					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
+					// Prefer full-snapshot thinking (ACP coalesced buffer) over
+					// token deltas so the card does not flicker one word at a time.
+					nextThinking := event.Content
+					if cardThinkingText != "" && !strings.HasPrefix(nextThinking, cardThinkingText) &&
+						!strings.HasPrefix(cardThinkingText, nextThinking) {
+						// Unrelated delta fragment — append.
+						nextThinking = cardThinkingText + nextThinking
+					}
+					cardThinkingText = truncateIf(nextThinking, e.display.ThinkingMaxLen)
 					_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
-				// Flush accumulated text segment before thinking display
-				previewActive := sp.canPreview()
-				if len(textParts) > segmentStart {
-					if !previewActive {
-						segment := strings.Join(textParts[segmentStart:], "")
-						if segment != "" {
-							for _, chunk := range splitMessage(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
-						}
-					}
-					segmentStart = len(textParts)
-					silentHold = false
-				}
-				sp.freeze()
-				if previewActive {
-					sp.detachPreview() // keep frozen preview visible as permanent message
-				}
+				// Flush accumulated text segment before thinking display.
+				// When progress card is active, fold mid-turn agent narration into
+				// the card and drop the stream preview so it does not become a
+				// permanent chat message (common with ACP agents that emit
+				// agent_message_chunk status lines before tools).
+				segmentStart, silentHold = foldPendingAgentTextBeforeProcess(
+					sp, cp, p, replyCtx, textParts, segmentStart, silentHold, e.display.ThinkingMaxLen, sendWorkspace,
+				)
 				preview := truncateIf(event.Content, e.display.ThinkingMaxLen)
 				thinkingMsg := fmt.Sprintf(e.i18n.T(MsgThinking), preview)
 				if !cp.AppendEvent(ProgressEntryThinking, preview, "", thinkingMsg) {
@@ -5103,24 +5333,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
-				// Flush accumulated text segment before tool display
-				previewActive := sp.canPreview()
-				if len(textParts) > segmentStart {
-					if !previewActive {
-						segment := strings.Join(textParts[segmentStart:], "")
-						if segment != "" {
-							for _, chunk := range splitMessage(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
-						}
-					}
-					segmentStart = len(textParts)
-					silentHold = false
-				}
-				sp.freeze()
-				if previewActive {
-					sp.detachPreview() // keep frozen preview visible as permanent message
-				}
+				// Flush accumulated text before tool display. With progress cards,
+				// fold agent_message narration into the card and drop stream
+				// preview so status lines do not become standalone IM messages.
+				segmentStart, silentHold = foldPendingAgentTextBeforeProcess(
+					sp, cp, p, replyCtx, textParts, segmentStart, silentHold, e.display.ThinkingMaxLen, sendWorkspace,
+				)
 				toolInput := event.ToolInput
 				var formattedInput string
 				if toolInput == "" {
@@ -5474,7 +5692,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && len(textParts) > 0 {
-				fullResponse = strings.Join(textParts, "")
+				// With tool progress shown, mid-turn agent_message narration was
+				// either folded into the progress card or committed as an earlier
+				// segment. Deliver only the post-tool segment as the final reply
+				// so status lines are not repeated in the answer message.
+				if e.display.ToolMessages && segmentStart > 0 && segmentStart < len(textParts) {
+					fullResponse = strings.Join(textParts[segmentStart:], "")
+				}
+				if strings.TrimSpace(fullResponse) == "" {
+					fullResponse = strings.Join(textParts, "")
+				}
 			}
 			if fullResponse == "" {
 				fullResponse = e.i18n.T(MsgEmptyResponse)
@@ -5535,6 +5762,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					SessionKey: sessionKey,
 					Platform:   p.Name(),
 					Content:    baseResponse,
+					Extra:      hookExtraForSentMessage(session, msgID),
 				})
 			}
 
@@ -6038,6 +6266,7 @@ channelClosed:
 			SessionKey: sessionKey,
 			Platform:   p.Name(),
 			Content:    fullResponse,
+			Extra:      hookExtraForSentMessage(session, msgID),
 		})
 
 		if toolCount > 0 && segmentStart > 0 {
@@ -9467,6 +9696,8 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 
+	session := sessions.GetOrCreateActive(msg.SessionKey)
+
 	if len(args) == 0 {
 		if !supportsCards(p) {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
@@ -9474,11 +9705,15 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 			models := switcher.AvailableModels(fetchCtx)
 
 			var sb strings.Builder
-			current := switcher.GetModel()
+			current := e.effectiveModel(session, agent)
 			if current == "" {
 				sb.WriteString(e.i18n.T(MsgModelDefault))
 			} else {
 				sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+				sb.WriteString("\n")
+			}
+			if def := switcher.GetModel(); def != "" && def != current {
+				sb.WriteString(e.i18n.Tf(MsgModelProjectDefault, def))
 				sb.WriteString("\n")
 			}
 			sb.WriteString("\n")
@@ -9527,6 +9762,20 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 
+	// /model reset — clear session override
+	if len(args) == 1 && strings.EqualFold(strings.TrimSpace(args[0]), "reset") {
+		session.ClearModelOverride()
+		sessions.Save()
+		e.cleanupInteractiveState(interactiveKey)
+		def := switcher.GetModel()
+		if def == "" {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModelResetDefaultEmpty))
+		} else {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelReset, def))
+		}
+		return
+	}
+
 	targetInput, ok := parseModelSwitchArgs(args)
 	if !ok {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModelUsage))
@@ -9534,6 +9783,18 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	}
 
 	target := strings.TrimSpace(targetInput)
+	if strings.EqualFold(target, "reset") {
+		session.ClearModelOverride()
+		sessions.Save()
+		e.cleanupInteractiveState(interactiveKey)
+		def := switcher.GetModel()
+		if def == "" {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModelResetDefaultEmpty))
+		} else {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelReset, def))
+		}
+		return
+	}
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
@@ -9541,12 +9802,8 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		target = resolveModelSwitchTarget(target, models)
 	}
 
-	target, err = e.switchModelOnAgent(agent, target, agent == e.agent)
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, err))
-		return
-	}
-	e.persistWorkspaceModelOverride(interactiveKey, msg.SessionKey, agent, target)
+	// Session-scoped only: do not SetModel / write config.toml.
+	session.SetModelOverride(target)
 	e.cleanupInteractiveState(interactiveKey)
 
 	// Keep the existing agent session ID so the next StartSession uses
@@ -9612,8 +9869,48 @@ func parseModelSwitchArgs(args []string) (string, bool) {
 	return "", false
 }
 
+// effectiveModel resolves the model for a conversation:
+// session override > workspace override > agent/provider default.
+func (e *Engine) effectiveModel(session *Session, agent Agent) string {
+	if session != nil {
+		if m := session.GetModelOverride(); m != "" {
+			return m
+		}
+	}
+	if e.projectState != nil && e.multiWorkspace {
+		if wd, ok := agent.(interface{ GetWorkDir() string }); ok {
+			if dir := strings.TrimSpace(wd.GetWorkDir()); dir != "" {
+				if m := e.projectState.WorkspaceModelOverride(normalizeWorkspacePath(dir)); m != "" {
+					return m
+				}
+			}
+		}
+	}
+	if switcher, ok := agent.(ModelSwitcher); ok {
+		return switcher.GetModel()
+	}
+	return ""
+}
+
+// startAgentSession starts or resumes an agent process, applying per-session model
+// via SessionStarterWithOptions when available (race-free concurrent sessions).
+func (e *Engine) startAgentSession(agent Agent, session *Session, sessionID string) (AgentSession, error) {
+	model := e.effectiveModel(session, agent)
+	if starter, ok := agent.(SessionStarterWithOptions); ok {
+		return starter.StartSessionWithOptions(e.ctx, sessionID, StartSessionOptions{Model: model})
+	}
+	if model != "" {
+		if switcher, ok := agent.(ModelSwitcher); ok && switcher.GetModel() != model {
+			slog.Debug("agent lacks SessionStarterWithOptions; session model override ignored until supported",
+				"agent", agent.Name(), "session_model", model, "agent_model", switcher.GetModel())
+		}
+	}
+	return agent.StartSession(e.ctx, sessionID)
+}
+
 // switchModel applies a runtime model selection to the global engine agent and
 // persists the change so reloads keep the selected default.
+// Used by management API / project defaults — not by chat `/model switch`.
 func (e *Engine) switchModel(target string) (string, error) {
 	return e.switchModelOnAgent(e.agent, target, true)
 }
@@ -11921,6 +12218,19 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 		return e.renderModelCard(sessionKey)
 	}
 	target = strings.TrimSpace(target)
+	session := sessions.GetOrCreateActive(sessionKey)
+	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
+
+	if strings.EqualFold(target, "reset") {
+		session.ClearModelOverride()
+		sessions.Save()
+		e.cleanupInteractiveState(interactiveKey)
+		def := switcher.GetModel()
+		if def == "" {
+			def = e.i18n.T(MsgModelDefaultShort)
+		}
+		return e.renderModelSwitchResultCard(def, nil)
+	}
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 		models := switcher.AvailableModels(fetchCtx)
@@ -11928,17 +12238,11 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 		cancel()
 	}
 
-	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
-	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
-	if err == nil {
-		e.persistWorkspaceModelOverride(interactiveKey, sessionKey, agent, resolved)
-	}
+	session.SetModelOverride(target)
+	sessions.Save()
 	e.cleanupInteractiveState(interactiveKey)
-	if err == nil {
-		sessions.Save()
-	}
 
-	return e.renderModelSwitchResultCard(resolved, err)
+	return e.renderModelSwitchResultCard(target, nil)
 }
 
 func (e *Engine) persistWorkspaceModelOverride(interactiveKey, sessionKey string, agent Agent, model string) {
@@ -12540,12 +12844,18 @@ func (e *Engine) pushDeleteModeResultCard(sessionKey string) {
 }
 
 func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveState, agent Agent, sessions *SessionManager, target string) {
-	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
-	if err == nil {
-		interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
-		e.persistWorkspaceModelOverride(interactiveKey, sessionKey, agent, resolved)
-		sessions.Save()
+	session := sessions.GetOrCreateActive(sessionKey)
+	resolved := strings.TrimSpace(target)
+	var err error
+	if strings.EqualFold(resolved, "reset") {
+		session.ClearModelOverride()
+		if switcher, ok := agent.(ModelSwitcher); ok {
+			resolved = switcher.GetModel()
+		}
+	} else {
+		session.SetModelOverride(resolved)
 	}
+	sessions.Save()
 
 	resultCard := e.renderModelSwitchResultCard(resolved, err)
 	if state != nil {
@@ -12783,13 +13093,19 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 	defer cancel()
 	models := switcher.AvailableModels(fetchCtx)
-	current := switcher.GetModel()
+	_, sessions := e.sessionContextForKey(sessionKey)
+	session := sessions.GetOrCreateActive(sessionKey)
+	current := e.effectiveModel(session, agent)
 
 	var sb strings.Builder
 	if current == "" {
 		sb.WriteString(e.i18n.T(MsgModelDefault))
 	} else {
 		sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+	}
+	if def := switcher.GetModel(); def != "" && def != current {
+		sb.WriteString("\n")
+		sb.WriteString(e.i18n.Tf(MsgModelProjectDefault, def))
 	}
 
 	var opts []CardSelectOption
@@ -15659,7 +15975,7 @@ func (e *Engine) HandleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	// Use the engine context (not the relay timeout context) so that the
 	// agent process is not killed when the relay deadline fires. The relay
 	// timeout only controls how long we *wait* for the response.
-	agentSession, err := agent.StartSession(e.ctx, session.GetAgentSessionID())
+	agentSession, err := e.startAgentSession(agent, session, session.GetAgentSessionID())
 	if err != nil {
 		// Resume failed — fall back to a fresh session so the relay is not
 		// permanently broken by a corrupted/stale session ID.
@@ -15668,7 +15984,7 @@ func (e *Engine) HandleRelay(ctx context.Context, fromProject, sourceSessionKey,
 				"relay_key", relaySessionKey, "error", err)
 			session.SetAgentSessionID("", agent.Name())
 			sessions.Save()
-			agentSession, err = agent.StartSession(e.ctx, "")
+			agentSession, err = e.startAgentSession(agent, session, "")
 		}
 		if err != nil {
 			return "", fmt.Errorf("start relay session: %w", err)

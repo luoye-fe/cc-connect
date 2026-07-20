@@ -2,8 +2,11 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -3357,6 +3360,290 @@ func TestHandleMessage_MultiWorkspacePreservesCCSessionKey(t *testing.T) {
 	}
 }
 
+func TestHandleMessage_PreflightBlockSkipsHookAndAgent(t *testing.T) {
+	hookCalls := atomic.Int32{}
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hookCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	preflightSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"decision":"block","code":"missing_scope","message":"请先完成飞书授权"}`))
+	}))
+	defer preflightSrv.Close()
+
+	p := &stubPlatformEngine{n: "feishu"}
+	agentSession := newResultAgentSession("agent reply")
+	agent := &resultAgent{session: agentSession}
+	e := NewEngine("test", agent, []Platform{p}, "", LangChinese)
+	e.SetHooks(NewHookManager("test", []HookConfig{
+		{Event: string(HookEventMessageReceived), Type: "http", URL: hookSrv.URL, Async: boolPtr(false)},
+	}, "sh", "-c", ""))
+	e.SetPreflight(NewPreflightManager("test", []PreflightCheckConfig{
+		{Type: "http", URL: preflightSrv.URL, Timeout: 1},
+	}))
+
+	e.handleMessage(p, &Message{
+		SessionKey: "feishu:oc_group",
+		Platform:   "feishu",
+		MessageID:  "om_1",
+		UserID:     "ou_user",
+		UserName:   "张三",
+		ChatName:   "售后群",
+		Content:    "hello",
+		ReplyCtx:   "ctx",
+	})
+
+	sent := p.getSent()
+	if len(sent) != 1 || sent[0] != "请先完成飞书授权" {
+		t.Fatalf("sent = %v, want exactly the preflight block message", sent)
+	}
+	if hookCalls.Load() != 0 {
+		t.Fatalf("message.received hook calls = %d, want 0", hookCalls.Load())
+	}
+	if len(agentSession.sentPrompts) != 0 {
+		t.Fatalf("agent prompts = %v, want none", agentSession.sentPrompts)
+	}
+}
+
+func TestHandleMessage_ReceivedHookIncludesMessageContext(t *testing.T) {
+	eventCh := make(chan HookEvent, 1)
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev HookEvent
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			t.Errorf("decode hook event: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		eventCh <- ev
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	p := &stubPlatformEngine{n: "feishu"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.SetHooks(NewHookManager("test", []HookConfig{
+		{Event: string(HookEventMessageReceived), Type: "http", URL: hookSrv.URL, Async: boolPtr(false)},
+	}, "sh", "-c", ""))
+
+	e.handleMessage(p, &Message{
+		SessionKey: "feishu:oc_group:ou_user",
+		Platform:   "feishu",
+		MessageID:  "om_received",
+		ChannelID:  "oc_group",
+		ChannelKey: "feishu:oc_group",
+		UserID:     "ou_user",
+		UserName:   "张三",
+		ChatName:   "售后群",
+		Content:    "/help",
+		ReplyCtx:   "ctx",
+	})
+
+	select {
+	case ev := <-eventCh:
+		if ev.Event != HookEventMessageReceived {
+			t.Fatalf("event = %s, want %s", ev.Event, HookEventMessageReceived)
+		}
+		if ev.SessionKey != "feishu:oc_group:ou_user" || ev.Platform != "feishu" {
+			t.Fatalf("session/platform = %q/%q", ev.SessionKey, ev.Platform)
+		}
+		if got := ev.Extra["message_id"]; got != "om_received" {
+			t.Fatalf("message_id = %#v, want om_received", got)
+		}
+		if got := ev.Extra["channel_id"]; got != "oc_group" {
+			t.Fatalf("channel_id = %#v, want oc_group", got)
+		}
+		if got := ev.Extra["channel_key"]; got != "feishu:oc_group" {
+			t.Fatalf("channel_key = %#v, want feishu:oc_group", got)
+		}
+		if got := ev.Extra["chat_name"]; got != "售后群" {
+			t.Fatalf("chat_name = %#v, want 售后群", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for message.received hook")
+	}
+}
+
+func TestHandleMessage_HookIncludesActiveCCSessionIDAcrossNew(t *testing.T) {
+	var eventsMu sync.Mutex
+	var events []HookEvent
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev HookEvent
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			t.Errorf("decode hook event: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		eventsMu.Lock()
+		events = append(events, ev)
+		eventsMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.SetHooks(NewHookManager("test", []HookConfig{
+		{Event: string(HookEventMessageReceived), Type: "http", URL: hookSrv.URL, Async: boolPtr(false)},
+	}, "sh", "-c", ""))
+
+	e.handleMessage(p, &Message{
+		SessionKey: "test:chat:user",
+		Platform:   "test",
+		MessageID:  "m_new",
+		UserID:     "user",
+		UserName:   "张三",
+		Content:    "/new first",
+		ReplyCtx:   "ctx-new",
+	})
+	e.handleMessage(p, &Message{
+		SessionKey: "test:chat:user",
+		Platform:   "test",
+		MessageID:  "m_help",
+		UserID:     "user",
+		UserName:   "张三",
+		Content:    "/help",
+		ReplyCtx:   "ctx-help",
+	})
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	if len(events) != 2 {
+		t.Fatalf("hook events = %d, want 2: %#v", len(events), events)
+	}
+	if got := events[0].Extra["cc_session_id"]; got != "s1" {
+		t.Fatalf("first cc_session_id = %#v, want s1", got)
+	}
+	if got := events[1].Extra["cc_session_id"]; got != "s2" {
+		t.Fatalf("second cc_session_id = %#v, want s2 after /new", got)
+	}
+}
+
+func TestProcessInteractiveEvents_MessageSentHookIncludesCCSessionID(t *testing.T) {
+	var eventsMu sync.Mutex
+	var events []HookEvent
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev HookEvent
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			t.Errorf("decode hook event: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		eventsMu.Lock()
+		events = append(events, ev)
+		eventsMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.SetHooks(NewHookManager("test", []HookConfig{
+		{Event: string(HookEventMessageSent), Type: "http", URL: hookSrv.URL, Async: boolPtr(false)},
+	}, "sh", "-c", ""))
+
+	sessionKey := "test:chat:user"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	session.SetAgentSessionID("agent-session-1", "stub")
+	agentSession := newControllableSession("agent-session-1")
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-1",
+	}
+	e.interactiveStates[sessionKey] = state
+	agentSession.events <- Event{Type: EventResult, Content: "assistant reply", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, "ctx-1")
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	if len(events) != 1 {
+		t.Fatalf("hook events = %d, want 1: %#v", len(events), events)
+	}
+	if got := events[0].Extra["cc_session_id"]; got != "s1" {
+		t.Fatalf("cc_session_id = %#v, want s1", got)
+	}
+	if got := events[0].Extra["agent_session_id"]; got != "agent-session-1" {
+		t.Fatalf("agent_session_id = %#v, want agent-session-1", got)
+	}
+	if got := events[0].Extra["trigger_message_id"]; got != "m1" {
+		t.Fatalf("trigger_message_id = %#v, want m1", got)
+	}
+}
+
+func TestSessionStartedHookIncludesTriggerMessageContext(t *testing.T) {
+	eventCh := make(chan HookEvent, 1)
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev HookEvent
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			t.Errorf("decode hook event: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		eventCh <- ev
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	p := &stubPlatformEngine{n: "feishu"}
+	agent := &resultAgent{session: newResultAgentSession("assistant reply")}
+	e := NewEngine("test", agent, []Platform{p}, "", LangChinese)
+	e.SetHooks(NewHookManager("test", []HookConfig{
+		{Event: string(HookEventSessionStarted), Type: "http", URL: hookSrv.URL, Async: boolPtr(false)},
+	}, "sh", "-c", ""))
+
+	e.handleMessage(p, &Message{
+		SessionKey: "feishu:oc_group:ou_user",
+		Platform:   "feishu",
+		MessageID:  "om_trigger",
+		ChannelID:  "oc_group",
+		UserID:     "ou_user",
+		UserName:   "张三",
+		ChatName:   "售后群",
+		Content:    "帮我看这个售后单",
+		ReplyCtx:   "ctx",
+	})
+
+	select {
+	case ev := <-eventCh:
+		if ev.Event != HookEventSessionStarted {
+			t.Fatalf("event = %s, want %s", ev.Event, HookEventSessionStarted)
+		}
+		if ev.SessionKey != "feishu:oc_group:ou_user" {
+			t.Fatalf("session_key = %q", ev.SessionKey)
+		}
+		if ev.Platform != "feishu" {
+			t.Fatalf("platform = %q", ev.Platform)
+		}
+		if ev.UserID != "ou_user" || ev.UserName != "张三" || ev.Content != "帮我看这个售后单" {
+			t.Fatalf("trigger message context missing: user_id=%q user_name=%q content=%q", ev.UserID, ev.UserName, ev.Content)
+		}
+		if got := ev.Extra["cc_session_id"]; got != "s1" {
+			t.Fatalf("cc_session_id = %#v, want s1", got)
+		}
+		if got := ev.Extra["agent_session_id"]; got != "result-session" {
+			t.Fatalf("agent_session_id = %#v, want result-session", got)
+		}
+		if got := ev.Extra["is_resume"]; got != false {
+			t.Fatalf("is_resume = %#v, want false", got)
+		}
+		if got := ev.Extra["message_id"]; got != "om_trigger" {
+			t.Fatalf("message_id = %#v, want om_trigger", got)
+		}
+		if got := ev.Extra["channel_id"]; got != "oc_group" {
+			t.Fatalf("channel_id = %#v, want oc_group", got)
+		}
+		if got := ev.Extra["chat_name"]; got != "售后群" {
+			t.Fatalf("chat_name = %#v, want 售后群", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for session.started hook")
+	}
+}
+
 func TestHandleMessage_AutoResetOnIdle_RotatesToNewSession(t *testing.T) {
 	p := &stubPlatformEngine{n: "test"}
 	agentSession := newResultAgentSession("fresh reply")
@@ -4480,17 +4767,18 @@ func TestCmdModel_UpdatesActiveProviderModel(t *testing.T) {
 
 	e.cmdModel(p, msg, []string{"switch", "gpt"})
 
-	if agent.model != "gpt-4.1" {
-		t.Fatalf("agent model = %q, want gpt-4.1", agent.model)
+	// Session-scoped: agent + config stay put.
+	if agent.model != "gpt-4.1-mini" {
+		t.Fatalf("agent model = %q, want unchanged gpt-4.1-mini", agent.model)
 	}
-	if got := agent.GetActiveProvider(); got == nil || got.Model != "gpt-4.1" {
-		t.Fatalf("active provider model = %#v, want gpt-4.1", got)
+	if got := agent.GetActiveProvider(); got == nil || got.Model != "gpt-4.1-mini" {
+		t.Fatalf("active provider model = %#v, want unchanged", got)
 	}
-	if got := agent.GetModel(); got != "gpt-4.1" {
-		t.Fatalf("GetModel() = %q, want gpt-4.1", got)
+	if savedProvider != "" || savedModel != "" {
+		t.Fatalf("config save = %q/%q, want empty", savedProvider, savedModel)
 	}
-	if savedProvider != "openai" || savedModel != "gpt-4.1" {
-		t.Fatalf("saved provider/model = %q/%q, want openai/gpt-4.1", savedProvider, savedModel)
+	if s.GetModelOverride() != "gpt-4.1" {
+		t.Fatalf("session override = %q, want gpt-4.1", s.GetModelOverride())
 	}
 	if active := e.sessions.GetOrCreateActive(msg.SessionKey); active.AgentSessionID != "existing-session" {
 		t.Fatalf("session id = %q, want preserved after model switch", active.AgentSessionID)
@@ -4505,11 +4793,14 @@ func TestCmdModel_DirectNameDoesNotNeedModelListMatch(t *testing.T) {
 
 	e.cmdModel(p, msg, []string{"switch", "custom/provider-model"})
 
-	if agent.model != "custom/provider-model" {
-		t.Fatalf("agent model = %q, want custom/provider-model", agent.model)
+	if agent.model != "" {
+		t.Fatalf("agent model = %q, want empty (session-scoped only)", agent.model)
 	}
 	if agent.calls != 0 {
 		t.Fatalf("AvailableModels calls = %d, want 0 for direct name switch", agent.calls)
+	}
+	if got := e.sessions.GetOrCreateActive(msg.SessionKey).GetModelOverride(); got != "custom/provider-model" {
+		t.Fatalf("override = %q", got)
 	}
 }
 
@@ -4521,11 +4812,14 @@ func TestCmdModel_AliasWithPunctuationStillResolves(t *testing.T) {
 
 	e.cmdModel(p, msg, []string{"switch", "gpt-4.1"})
 
-	if agent.model != "openai/gpt-4.1" {
-		t.Fatalf("agent model = %q, want openai/gpt-4.1", agent.model)
+	if agent.model != "" {
+		t.Fatalf("agent model = %q, want empty", agent.model)
 	}
 	if agent.calls != 1 {
 		t.Fatalf("AvailableModels calls = %d, want 1 for punctuated alias lookup", agent.calls)
+	}
+	if got := e.sessions.GetOrCreateActive(msg.SessionKey).GetModelOverride(); got != "openai/gpt-4.1" {
+		t.Fatalf("override = %q, want openai/gpt-4.1", got)
 	}
 }
 
@@ -4537,8 +4831,8 @@ func TestCmdModel_AliasStillResolvesOnColdStart(t *testing.T) {
 
 	e.cmdModel(p, msg, []string{"switch", "gpt"})
 
-	if agent.model != "gpt-4.1" {
-		t.Fatalf("agent model = %q, want gpt-4.1", agent.model)
+	if got := e.sessions.GetOrCreateActive(msg.SessionKey).GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("override = %q, want gpt-4.1", got)
 	}
 }
 
@@ -4550,12 +4844,12 @@ func TestCmdModel_LegacySyntaxStillWorks(t *testing.T) {
 
 	e.cmdModel(p, msg, []string{"gpt"})
 
-	if agent.model != "gpt-4.1" {
-		t.Fatalf("agent model = %q, want gpt-4.1", agent.model)
+	if got := e.sessions.GetOrCreateActive(msg.SessionKey).GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("override = %q, want gpt-4.1", got)
 	}
 }
 
-func TestCmdModel_SavesModelWhenNoActiveProvider(t *testing.T) {
+func TestCmdModel_DoesNotWriteConfigOnSwitch(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	agent := &stubModelModeAgent{
 		model: "gpt-4.1-mini",
@@ -4578,15 +4872,18 @@ func TestCmdModel_SavesModelWhenNoActiveProvider(t *testing.T) {
 	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
 	e.cmdModel(p, msg, []string{"switch", "gpt"})
 
-	if agent.model != "gpt-4.1" {
-		t.Fatalf("agent model = %q, want gpt-4.1", agent.model)
+	if agent.model != "gpt-4.1-mini" {
+		t.Fatalf("agent model = %q, want unchanged gpt-4.1-mini", agent.model)
 	}
-	if savedModel != "gpt-4.1" {
-		t.Fatalf("saved model = %q, want gpt-4.1", savedModel)
+	if savedModel != "" {
+		t.Fatalf("saved model = %q, want empty (no config write)", savedModel)
+	}
+	if got := e.sessions.GetOrCreateActive(msg.SessionKey).GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("override = %q", got)
 	}
 }
 
-func TestCmdModel_DoesNotClaimSuccessWhenModelSaveFails(t *testing.T) {
+func TestCmdModel_SucceedsEvenIfConfigSaveFuncWouldFail(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	agent := &stubModelModeAgent{
 		model: "gpt-4.1-mini",
@@ -4613,18 +4910,21 @@ func TestCmdModel_DoesNotClaimSuccessWhenModelSaveFails(t *testing.T) {
 	if agent.model != "gpt-4.1-mini" {
 		t.Fatalf("agent model = %q, want unchanged gpt-4.1-mini", agent.model)
 	}
+	if s.GetModelOverride() != "gpt-4.1" {
+		t.Fatalf("override = %q, want gpt-4.1", s.GetModelOverride())
+	}
 	if active := e.sessions.GetOrCreateActive(msg.SessionKey); active.AgentSessionID != "existing-session" {
-		t.Fatalf("session id = %q, want existing-session after failure", active.AgentSessionID)
+		t.Fatalf("session id = %q, want existing-session", active.AgentSessionID)
 	}
 	if active := e.sessions.GetOrCreateActive(msg.SessionKey); len(active.History) != 1 {
-		t.Fatalf("history length = %d, want 1 after failure", len(active.History))
+		t.Fatalf("history length = %d, want 1", len(active.History))
 	}
 	sent := p.getSent()
 	if len(sent) != 1 {
 		t.Fatalf("sent messages = %d, want 1", len(sent))
 	}
-	if !strings.Contains(sent[0], "Failed to change model") {
-		t.Fatalf("reply = %q, want model change failure message", sent[0])
+	if !strings.Contains(sent[0], "gpt-4.1") {
+		t.Fatalf("reply = %q, want success mentioning gpt-4.1", sent[0])
 	}
 }
 
@@ -4655,11 +4955,14 @@ func TestCmdModel_MultiWorkspaceUsesWorkspaceAgentAndSessions(t *testing.T) {
 
 	e.cmdModel(p, msg, []string{"switch", "gpt"})
 
-	if wsAgent.model != "gpt-4.1" {
-		t.Fatalf("workspace agent model = %q, want gpt-4.1", wsAgent.model)
+	if wsAgent.model != "gpt-4.1-mini" {
+		t.Fatalf("workspace agent model = %q, want unchanged gpt-4.1-mini", wsAgent.model)
 	}
 	if globalAgent.model != "gpt-4.1-mini" {
 		t.Fatalf("global agent model = %q, want unchanged", globalAgent.model)
+	}
+	if got := ws.sessions.GetOrCreateActive(msg.SessionKey).GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("workspace session override = %q, want gpt-4.1", got)
 	}
 	if got := ws.sessions.GetOrCreateActive(msg.SessionKey).AgentSessionID; got != "workspace-session" {
 		t.Fatalf("workspace session id = %q, want preserved", got)
@@ -4699,78 +5002,137 @@ func TestCmdModel_MultiWorkspaceSwitchDoesNotMutateProviderModel(t *testing.T) {
 
 	e.cmdModel(p, msg, []string{"switch", "gpt"})
 
-	if wsAgent.model != "gpt-4.1" {
-		t.Fatalf("workspace agent model = %q, want gpt-4.1", wsAgent.model)
+	// Session-scoped: agent global fields stay put; override is on the session.
+	if wsAgent.model != "gpt-4.1-mini" {
+		t.Fatalf("workspace agent model = %q, want unchanged gpt-4.1-mini", wsAgent.model)
 	}
-	if got := wsAgent.GetActiveProvider(); got == nil || got.Model != "gpt-4.1-mini" {
-		t.Fatalf("workspace active provider = %#v, want unchanged model gpt-4.1-mini", got)
+	sess := ws.sessions.GetOrCreateActive(msg.SessionKey)
+	if got := sess.GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("session model override = %q, want gpt-4.1", got)
+	}
+	if got := e.effectiveModel(sess, wsAgent); got != "gpt-4.1" {
+		t.Fatalf("effectiveModel = %q, want gpt-4.1", got)
 	}
 }
 
-func TestCmdModel_MultiWorkspacePersistsWorkspaceModelForRecreatedAgent(t *testing.T) {
-	agentName := "test-workspace-model-override"
-	RegisterAgent(agentName, func(opts map[string]any) (Agent, error) {
-		agent := &namedStubModelModeAgent{name: agentName}
-		if model, ok := opts["model"].(string); ok {
-			agent.model = model
-		}
-		if mode, ok := opts["mode"].(string); ok {
-			agent.mode = mode
-		}
-		return agent, nil
-	})
-
+func TestCmdModel_SessionOverrideDoesNotPersistConfigOrAgent(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
-	globalAgent := &namedStubModelModeAgent{
-		name: agentName,
-		stubModelModeAgent: stubModelModeAgent{
-			model: "global-old",
-			mode:  "default",
+	agent := &stubModelModeAgent{
+		model: "global-old",
+		providers: []ProviderConfig{
+			{Name: "openai", Model: "global-old", Models: []ModelOption{{Name: "gpt-4.1", Alias: "gpt"}}},
 		},
+		active: "openai",
 	}
-	e := NewEngine("test", globalAgent, []Platform{p}, "", LangEnglish)
-	e.SetProjectStateStore(NewProjectStateStore(filepath.Join(t.TempDir(), "projects", "test.state.json")))
-	e.SetMultiWorkspace(t.TempDir(), filepath.Join(t.TempDir(), "bindings.json"))
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 
 	var savedModel string
 	e.SetModelSaveFunc(func(model string) error {
 		savedModel = model
 		return nil
 	})
+	var savedProvider, savedProviderModel string
+	e.SetProviderModelSaveFunc(func(name, model string) error {
+		savedProvider, savedProviderModel = name, model
+		return nil
+	})
 
-	wsDir := normalizeWorkspacePath(t.TempDir())
-	channelID := "C-model-override"
-	e.workspaceBindings.Bind("project:test", channelID, "chan", wsDir)
-	msg := &Message{SessionKey: "feishu:" + channelID + ":u1", ReplyCtx: "ctx"}
-
+	msg := &Message{SessionKey: "test:user-a", ReplyCtx: "ctx"}
 	e.cmdModel(p, msg, []string{"switch", "gpt"})
 
-	if savedModel != "" {
-		t.Fatalf("global model save called with %q, want no config save for workspace switch", savedModel)
+	if savedModel != "" || savedProvider != "" || savedProviderModel != "" {
+		t.Fatalf("config save triggered: model=%q provider=%q/%q", savedModel, savedProvider, savedProviderModel)
 	}
-	if globalAgent.model != "global-old" {
-		t.Fatalf("global agent model = %q, want unchanged", globalAgent.model)
+	if agent.model != "global-old" {
+		t.Fatalf("agent model = %q, want global-old", agent.model)
 	}
-	if got := e.projectState.WorkspaceModelOverride(wsDir); got != "gpt-4.1" {
-		t.Fatalf("WorkspaceModelOverride(%q) = %q, want gpt-4.1", wsDir, got)
+	if got := agent.GetActiveProvider(); got == nil || got.Model != "global-old" {
+		t.Fatalf("provider model = %#v, want global-old", got)
 	}
+	sess := e.sessions.GetOrCreateActive(msg.SessionKey)
+	if got := sess.GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("session override = %q, want gpt-4.1", got)
+	}
+}
 
-	ws := e.workspacePool.GetOrCreate(wsDir)
-	ws.mu.Lock()
-	ws.agent = nil
-	ws.sessions = nil
-	ws.mu.Unlock()
+func TestCmdModel_SessionOverrideIsolatedPerSessionKey(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubModelModeAgent{
+		model: "default-model",
+		providers: []ProviderConfig{{
+			Name: "openai", Model: "default-model",
+			Models: []ModelOption{{Name: "gpt-4.1", Alias: "gpt"}, {Name: "gpt-4.1-mini", Alias: "mini"}},
+		}},
+		active: "openai",
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 
-	recreatedRaw, _, err := e.getOrCreateWorkspaceAgent(wsDir)
-	if err != nil {
-		t.Fatalf("getOrCreateWorkspaceAgent returned error: %v", err)
+	msgA := &Message{SessionKey: "test:topic-a", ReplyCtx: "ctx"}
+	msgB := &Message{SessionKey: "test:topic-b", ReplyCtx: "ctx"}
+	e.cmdModel(p, msgA, []string{"switch", "gpt"})
+	e.cmdModel(p, msgB, []string{"switch", "gpt-4.1-mini"})
+
+	sA := e.sessions.GetOrCreateActive(msgA.SessionKey)
+	sB := e.sessions.GetOrCreateActive(msgB.SessionKey)
+	if got := sA.GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("session A override = %q, want gpt-4.1", got)
 	}
-	recreated, ok := recreatedRaw.(*namedStubModelModeAgent)
-	if !ok {
-		t.Fatalf("workspace agent type = %T, want *namedStubModelModeAgent", recreatedRaw)
+	if got := sB.GetModelOverride(); got != "gpt-4.1-mini" {
+		t.Fatalf("session B override = %q, want gpt-4.1-mini", got)
 	}
-	if recreated.model != "gpt-4.1" {
-		t.Fatalf("recreated workspace model = %q, want persisted workspace model gpt-4.1", recreated.model)
+	if e.effectiveModel(sA, agent) != "gpt-4.1" || e.effectiveModel(sB, agent) != "gpt-4.1-mini" {
+		t.Fatalf("effective models A=%q B=%q", e.effectiveModel(sA, agent), e.effectiveModel(sB, agent))
+	}
+}
+
+func TestCmdModel_NewKeepsModelOverride(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubModelModeAgent{
+		model: "default-model",
+		providers: []ProviderConfig{{
+			Name: "openai", Model: "default-model",
+			Models: []ModelOption{{Name: "gpt-4.1", Alias: "gpt"}},
+		}},
+		active: "openai",
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:same-key", ReplyCtx: "ctx"}
+	e.cmdModel(p, msg, []string{"switch", "gpt"})
+
+	s := e.sessions.GetOrCreateActive(msg.SessionKey)
+	s.SetAgentSessionID("old-agent-session", "test")
+	// Simulate /new: clear agent session id, keep SessionKey + model override.
+	s.SetAgentSessionID("", "")
+	s.ClearHistory()
+
+	if got := s.GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("after /new model override = %q, want gpt-4.1", got)
+	}
+	if e.effectiveModel(s, agent) != "gpt-4.1" {
+		t.Fatalf("effective after /new = %q", e.effectiveModel(s, agent))
+	}
+}
+
+func TestCmdModel_ResetClearsOverride(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubModelModeAgent{
+		model: "default-model",
+		providers: []ProviderConfig{{
+			Name: "openai", Model: "default-model",
+			Models: []ModelOption{{Name: "gpt-4.1", Alias: "gpt"}},
+		}},
+		active: "openai",
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:reset", ReplyCtx: "ctx"}
+	e.cmdModel(p, msg, []string{"switch", "gpt"})
+	e.cmdModel(p, msg, []string{"reset"})
+	s := e.sessions.GetOrCreateActive(msg.SessionKey)
+	if got := s.GetModelOverride(); got != "" {
+		t.Fatalf("override after reset = %q, want empty", got)
+	}
+	if e.effectiveModel(s, agent) != "default-model" {
+		t.Fatalf("effective after reset = %q, want default-model", e.effectiveModel(s, agent))
 	}
 }
 
@@ -4800,6 +5162,9 @@ func TestCmdModel_KeepHistoryPreservesSessionID(t *testing.T) {
 	}
 	if got := len(s.GetHistory(0)); got != 1 {
 		t.Fatalf("history len = %d, want 1 (original entry preserved)", got)
+	}
+	if got := s.GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("model override = %q, want gpt-4.1", got)
 	}
 }
 
@@ -9365,11 +9730,14 @@ func TestHandleCardNav_ModelSwitchesAndRefreshesCard(t *testing.T) {
 	if card == nil {
 		t.Fatal("expected immediate result card")
 	}
-	if text := card.RenderText(); !strings.Contains(text, "Model switched to `new-model`.") {
+	if text := card.RenderText(); !strings.Contains(text, "new-model") {
 		t.Fatalf("result card = %q", text)
 	}
-	if agent.model != "new-model" {
-		t.Fatalf("model = %q, want new-model", agent.model)
+	if agent.model != "old" {
+		t.Fatalf("agent model = %q, want unchanged old", agent.model)
+	}
+	if got := e.sessions.GetOrCreateActive(sessionKey).GetModelOverride(); got != "new-model" {
+		t.Fatalf("session override = %q, want new-model", got)
 	}
 	if refreshed := p.getRefreshedCards(); len(refreshed) != 0 {
 		t.Fatalf("unexpected async refreshed cards: %d", len(refreshed))
@@ -9413,11 +9781,14 @@ func TestHandleCardNav_ModelUsesWorkspaceContext(t *testing.T) {
 		t.Fatalf("result card = %q, want switched workspace model", text)
 	}
 
-	if wsAgent.model != "gpt-4.1" {
-		t.Fatalf("workspace agent model = %q, want gpt-4.1", wsAgent.model)
+	if wsAgent.model != "workspace-old" {
+		t.Fatalf("workspace agent model = %q, want unchanged workspace-old", wsAgent.model)
 	}
 	if globalAgent.model != "global-old" {
 		t.Fatalf("global agent model = %q, want unchanged", globalAgent.model)
+	}
+	if got := ws.sessions.GetOrCreateActive(sessionKey).GetModelOverride(); got != "gpt-4.1" {
+		t.Fatalf("workspace session override = %q, want gpt-4.1", got)
 	}
 	if got := ws.sessions.GetOrCreateActive(sessionKey).AgentSessionID; got != "workspace-session" {
 		t.Fatalf("workspace session id = %q, want preserved", got)
@@ -9430,7 +9801,7 @@ func TestHandleCardNav_ModelUsesWorkspaceContext(t *testing.T) {
 	}
 }
 
-func TestHandleCardNav_ModelSwitchFailureRefreshesCard(t *testing.T) {
+func TestHandleCardNav_ModelSwitchIgnoresConfigSaveFunc(t *testing.T) {
 	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	agent := &stubModelModeAgent{model: "old"}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
@@ -9439,10 +9810,16 @@ func TestHandleCardNav_ModelSwitchFailureRefreshesCard(t *testing.T) {
 	sessionKey := "feishu:channel1:user1"
 	card := e.handleCardNav("act:/model broken-model", sessionKey)
 	if card == nil {
-		t.Fatal("expected immediate failure card")
+		t.Fatal("expected immediate result card")
 	}
-	if text := card.RenderText(); !strings.Contains(text, "Failed to switch model: save model: save failed") {
-		t.Fatalf("failure card = %q", text)
+	if text := card.RenderText(); !strings.Contains(text, "broken-model") {
+		t.Fatalf("result card = %q", text)
+	}
+	if got := e.sessions.GetOrCreateActive(sessionKey).GetModelOverride(); got != "broken-model" {
+		t.Fatalf("override = %q", got)
+	}
+	if agent.model != "old" {
+		t.Fatalf("agent model = %q, want old", agent.model)
 	}
 	if refreshed := p.getRefreshedCards(); len(refreshed) != 0 {
 		t.Fatalf("unexpected async refreshed cards: %d", len(refreshed))
@@ -9469,7 +9846,7 @@ func TestHandleCardNav_ModelResultBackReturnsModelCard(t *testing.T) {
 		t.Fatal("expected /model card")
 	}
 	text := card.RenderText()
-	if !strings.Contains(text, "Current model: gpt-5.4") {
+	if !strings.Contains(text, "gpt-5.4") {
 		t.Fatalf("model card text = %q", text)
 	}
 }

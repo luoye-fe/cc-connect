@@ -107,9 +107,10 @@ func init() {
 }
 
 type replyContext struct {
-	messageID  string
-	chatID     string
-	sessionKey string
+	messageID       string
+	chatID          string
+	sessionKey      string
+	nativeThreadMsg bool
 }
 
 type Platform struct {
@@ -130,6 +131,8 @@ type Platform struct {
 	respondToAtEveryoneAndHere bool
 	shareSessionInChannel      bool
 	threadIsolation            bool
+	threadIsolationBlackGroup  string
+	threadIsolationWhiteGroup  string
 	// noReplyToTrigger: when true, send via Create instead of Im.Message.Reply (no quote to the user's message).
 	noReplyToTrigger bool
 	resolveMentions  bool
@@ -168,6 +171,7 @@ type Platform struct {
 	// without requiring another @bot mention. Value is the last-seen time so
 	// stale entries can be expired by a future TTL sweep if needed.
 	activeThreadSessions sync.Map // sessionKey -> time.Time
+	nativeThreadSessions sync.Map // sessionKey -> time.Time
 
 	richCardImageMu         sync.Mutex
 	richCardImageResolved   map[string]string
@@ -310,6 +314,8 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	respondToAtEveryoneAndHere, _ := opts["respond_to_at_everyone_and_here"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	threadIsolation, _ := opts["thread_isolation"].(bool)
+	threadIsolationBlackGroup, _ := opts["thread_isolation_black_group"].(string)
+	threadIsolationWhiteGroup, _ := opts["thread_isolation_white_group"].(string)
 	resolveMentionsOpt, _ := opts["resolve_mentions"].(bool)
 	noReplyToTrigger := false
 	if v, ok := opts["reply_to_trigger"].(bool); ok && !v {
@@ -401,6 +407,8 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		respondToAtEveryoneAndHere: respondToAtEveryoneAndHere,
 		shareSessionInChannel:      shareSessionInChannel,
 		threadIsolation:            threadIsolation,
+		threadIsolationBlackGroup:  threadIsolationBlackGroup,
+		threadIsolationWhiteGroup:  threadIsolationWhiteGroup,
 		resolveMentions:            resolveMentionsOpt,
 		noReplyToTrigger:           noReplyToTrigger,
 		client:                     lark.NewClient(appID, appSecret, clientOpts...),
@@ -1340,7 +1348,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 			// through without re-mentioning the bot. Plain text and rich-text
 			// posts still require an explicit @bot to avoid pulling in
 			// unrelated chatter.
-			case p.threadIsolation && isAttachmentMsgType(msgType) && p.isActiveThreadSession(sessionKey):
+			case isAttachmentMsgType(msgType) && p.isActiveThreadSession(sessionKey):
 				slog.Debug(p.tag()+": passing attachment through active thread without mention",
 					"chat_id", chatID, "session_key", sessionKey, "msg_type", msgType, "message_id", messageID)
 			default:
@@ -1378,7 +1386,8 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	mentions := msg.Mentions
 	parentID := stringValue(msg.ParentId)
 
-	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
+	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, nativeThreadMsg: isNativeThreadMessage(msg)}
+	p.markNativeThreadSession(sessionKey, rctx.nativeThreadMsg)
 	slog.Debug(p.tag()+": routed inbound message",
 		"message_id", messageID,
 		"session_key", sessionKey,
@@ -1387,7 +1396,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 
 	// Mark this thread as bot-engaged so subsequent attachment-only messages
 	// in the same thread can pass through without re-mentioning the bot.
-	p.markThreadSessionActive(sessionKey)
+	p.markThreadSessionActiveForContext(sessionKey, rctx.nativeThreadMsg)
 
 	// Dispatch message handling asynchronously so the SDK event loop is not
 	// blocked by IO-heavy operations (image/audio download, handler HTTP calls).
@@ -1429,7 +1438,7 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 	// inside a thread — the thread already provides conversational context, and
 	// long quoted prefixes can drown out the user's actual text (issue #764).
 	var quoted quotedMessage
-	if parentID != "" && !(p.threadIsolation && isThreadSessionKey(sessionKey)) {
+	if parentID != "" && !p.shouldUseThreadContext(sessionKey) {
 		quoted = p.fetchQuotedMessage(ctx, parentID)
 	}
 
@@ -1668,6 +1677,24 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quoted.text, Images: images, ReplyCtx: rctx,
+			UserMessageTimeMs: createTimeMs,
+		})
+
+	case "interactive":
+		// Main inbound path: resolve text + images via raw_card_content when
+		// possible. Quote chain / merge_forward share resolveInteractiveCard.
+		text, cardImages := p.resolveInteractiveCard(messageID, content)
+		if strings.TrimSpace(text) == "" && len(cardImages) == 0 {
+			slog.Debug(p.tag()+": interactive card produced no content", "message_id", messageID)
+			return
+		}
+		p.dispatchCoreMessage(&core.Message{
+			SessionKey: sessionKey, Platform: p.platformName,
+			MessageID: messageID,
+			UserID:    userID, UserName: userName, ChatName: chatName,
+			Content: text, ExtraContent: quoted.text,
+			Images:            append(append([]core.ImageAttachment{}, quoted.images...), cardImages...),
+			ReplyCtx:          rctx,
 			UserMessageTimeMs: createTimeMs,
 		})
 
@@ -2016,7 +2043,11 @@ func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *ch
 			}
 		}
 	case "interactive":
-		text = extractInteractiveCardText(content)
+		// Content is already raw_card_content; pass messageID so card images
+		// can be downloaded (isRawCardContent skips a redundant re-fetch).
+		var cardImages []core.ImageAttachment
+		text, cardImages = p.resolveInteractiveCard(messageID, content)
+		images = append(images, cardImages...)
 	default:
 		text = fmt.Sprintf("[%s]", item.MsgType)
 	}
@@ -2189,11 +2220,286 @@ func extractPostPlainText(content string) string {
 	return strings.Join(parts, "\n")
 }
 
+// interactiveCardPlaceholder is returned when card JSON cannot be parsed into
+// readable text.
+const interactiveCardPlaceholder = "[interactive card]"
+
+// resolveInteractiveCard is the single call-site entry for turning a Feishu
+// interactive card into agent-readable text plus downloaded images.
+//
+// Strategy: when messageID is available, always load raw_card_content first.
+// Event bodies and default Get responses are simplified (often just title +
+// "请升级至最新版本客户端，以查看内容") and hide @mentions, multi-images, and
+// real markdown. Skip the re-fetch only when eventContent is already a
+// raw_card wrapper ({"json_card":...}), e.g. quote-chain content that was
+// fetched with raw_card_content.
+//
+// Images are resolved from json_attachment.images (imageID → origin_key) and
+// legacy image_key fields, then downloaded via MessageResource.
+//
+// Parse-quality upgrades should go into extractInteractiveCardText /
+// extractInteractiveCardImageKeys. Callers (main inbound path, quote chain,
+// merge_forward) must use this function so they stay consistent.
+func (p *Platform) resolveInteractiveCard(messageID, eventContent string) (string, []core.ImageAttachment) {
+	body := eventContent
+	// Prefer full raw card whenever we can fetch by id.
+	if messageID != "" && !isRawCardContent(eventContent) {
+		if raw := p.fetchInteractiveCardRawContent(messageID); raw != "" {
+			rawText := extractInteractiveCardText(raw)
+			rawKeys := extractInteractiveCardImageKeys(raw)
+			if interactiveCardTextUseful(rawText) || len(rawKeys) > 0 {
+				body = raw
+			} else {
+				slog.Debug(p.tag()+": raw interactive card parse unusable, falling back to event content",
+					"message_id", messageID)
+			}
+		}
+	}
+
+	text := extractInteractiveCardText(body)
+	if strings.TrimSpace(text) == "" {
+		text = interactiveCardPlaceholder
+	}
+
+	keys := extractInteractiveCardImageKeys(body)
+	// If raw body had no resolvable keys, try the event payload (simplified
+	// form often still carries a direct image_key).
+	if len(keys) == 0 && body != eventContent {
+		keys = extractInteractiveCardImageKeys(eventContent)
+	}
+	images := p.downloadInteractiveCardImages(messageID, keys)
+	return text, images
+}
+
+// resolveInteractiveCardText is a text-only wrapper around resolveInteractiveCard
+// for call sites / tests that do not need image bytes.
+func (p *Platform) resolveInteractiveCardText(messageID, eventContent string) string {
+	text, _ := p.resolveInteractiveCard(messageID, eventContent)
+	return text
+}
+
+func interactiveCardTextUseful(text string) bool {
+	t := strings.TrimSpace(text)
+	return t != "" && t != interactiveCardPlaceholder
+}
+
+// isRawCardContent reports whether content already carries raw_card_content
+// shape ({"json_card": "..."}). Used to avoid a redundant re-fetch.
+func isRawCardContent(content string) bool {
+	if strings.TrimSpace(content) == "" {
+		return false
+	}
+	var wrapper struct {
+		JsonCard string `json:"json_card"`
+	}
+	return json.Unmarshal([]byte(content), &wrapper) == nil && wrapper.JsonCard != ""
+}
+
+// fetchInteractiveCardRawContent loads message body with raw_card_content so
+// schema 2.0 cards return full json_card instead of simplified final state.
+func (p *Platform) fetchInteractiveCardRawContent(messageID string) string {
+	if messageID == "" || p.client == nil {
+		return ""
+	}
+	apiPath := fmt.Sprintf("/open-apis/im/v1/messages/%s?card_msg_content_type=raw_card_content", messageID)
+	apiResp, err := p.client.Get(context.Background(), apiPath, nil, larkcore.AccessTokenTypeTenant)
+	if err != nil {
+		slog.Debug(p.tag()+": fetch interactive card raw content failed", "message_id", messageID, "error", err)
+		return ""
+	}
+	var resp struct {
+		Code int `json:"code"`
+		Data struct {
+			Items []struct {
+				Body struct {
+					Content string `json:"content"`
+				} `json:"body"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(apiResp.RawBody, &resp); err != nil || resp.Code != 0 || len(resp.Data.Items) == 0 {
+		slog.Debug(p.tag()+": fetch interactive card raw content: parse failed or no data", "message_id", messageID)
+		return ""
+	}
+	return resp.Data.Items[0].Body.Content
+}
+
+// extractInteractiveCardImageKeys returns downloadable image file keys in card
+// display order when possible.
+//
+// Sources:
+//   - raw_card json_attachment.images: imageID → origin_key (schema 2.0)
+//   - img/image elements: property.imageID (mapped), property.image_key, image_key
+//   - legacy simplified elements: {"tag":"img","image_key":"..."}
+func extractInteractiveCardImageKeys(content string) []string {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+
+	var wrapper struct {
+		JsonCard       string `json:"json_card"`
+		JsonAttachment struct {
+			Images map[string]struct {
+				OriginKey string `json:"origin_key"`
+			} `json:"images"`
+		} `json:"json_attachment"`
+	}
+	attachmentByID := make(map[string]string)
+	cardJSON := content
+	if json.Unmarshal([]byte(content), &wrapper) == nil {
+		if wrapper.JsonCard != "" {
+			cardJSON = wrapper.JsonCard
+		}
+		for id, img := range wrapper.JsonAttachment.Images {
+			if k := strings.TrimSpace(img.OriginKey); k != "" {
+				attachmentByID[id] = k
+			}
+		}
+	}
+
+	var keys []string
+	seen := make(map[string]struct{})
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+
+	var card map[string]json.RawMessage
+	if json.Unmarshal([]byte(cardJSON), &card) == nil {
+		if raw, ok := card["body"]; ok {
+			var body struct {
+				Elements []json.RawMessage `json:"elements"`
+				Property struct {
+					Elements []json.RawMessage `json:"elements"`
+				} `json:"property"`
+			}
+			if json.Unmarshal(raw, &body) == nil {
+				if len(body.Property.Elements) > 0 {
+					collectCardImageKeysFromElements(body.Property.Elements, attachmentByID, add)
+				} else if len(body.Elements) > 0 {
+					collectCardImageKeysFromElements(body.Elements, attachmentByID, add)
+				}
+			}
+		}
+		if raw, ok := card["elements"]; ok {
+			var nested [][]json.RawMessage
+			if json.Unmarshal(raw, &nested) == nil && len(nested) > 0 {
+				for _, row := range nested {
+					collectCardImageKeysFromElements(row, attachmentByID, add)
+				}
+			} else {
+				var flat []json.RawMessage
+				if json.Unmarshal(raw, &flat) == nil {
+					collectCardImageKeysFromElements(flat, attachmentByID, add)
+				}
+			}
+		}
+	}
+
+	// Attachment keys not referenced by body img tags (still part of the card).
+	// Append after ordered refs so layout order is preserved first.
+	for _, origin := range attachmentByID {
+		add(origin)
+	}
+
+	return keys
+}
+
+func collectCardImageKeysFromElements(elements []json.RawMessage, attachmentByID map[string]string, add func(string)) {
+	for _, raw := range elements {
+		var elem struct {
+			Tag      string `json:"tag"`
+			ImageKey string `json:"image_key"`
+			Property struct {
+				ImageKey     string            `json:"image_key"`
+				ImgKey       string            `json:"img_key"`
+				ImageID      string            `json:"imageID"`
+				ImageId      string            `json:"image_id"`
+				Elements     []json.RawMessage `json:"elements"`
+				I18nElements json.RawMessage   `json:"i18nElements"`
+			} `json:"property"`
+		}
+		if json.Unmarshal(raw, &elem) != nil {
+			continue
+		}
+		switch elem.Tag {
+		case "img", "image":
+			if elem.ImageKey != "" {
+				add(elem.ImageKey)
+			}
+			if elem.Property.ImageKey != "" {
+				add(elem.Property.ImageKey)
+			}
+			if elem.Property.ImgKey != "" {
+				add(elem.Property.ImgKey)
+			}
+			for _, id := range []string{elem.Property.ImageID, elem.Property.ImageId} {
+				if id == "" {
+					continue
+				}
+				if origin, ok := attachmentByID[id]; ok {
+					add(origin)
+				}
+			}
+		}
+		if len(elem.Property.Elements) > 0 {
+			collectCardImageKeysFromElements(elem.Property.Elements, attachmentByID, add)
+		}
+		if len(elem.Property.I18nElements) > 0 {
+			var locales map[string][]json.RawMessage
+			if json.Unmarshal(elem.Property.I18nElements, &locales) == nil {
+				for _, key := range []string{"zh_cn", "zh_hk", "zh_tw", "en_us", "ja_jp"} {
+					if els, ok := locales[key]; ok && len(els) > 0 {
+						collectCardImageKeysFromElements(els, attachmentByID, add)
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+// downloadInteractiveCardImages fetches each image key as a MessageResource.
+// Failures are logged and skipped so text still reaches the agent.
+func (p *Platform) downloadInteractiveCardImages(messageID string, keys []string) []core.ImageAttachment {
+	if messageID == "" || p.client == nil || len(keys) == 0 {
+		return nil
+	}
+	var images []core.ImageAttachment
+	for _, key := range keys {
+		data, mimeType, err := p.downloadImage(messageID, key)
+		if err != nil {
+			slog.Warn(p.tag()+": download interactive card image failed",
+				"message_id", messageID, "key", key, "error", err)
+			continue
+		}
+		images = append(images, core.ImageAttachment{MimeType: mimeType, Data: data})
+	}
+	if len(images) > 0 {
+		slog.Info(p.tag()+": interactive card images downloaded",
+			"message_id", messageID, "count", len(images), "keys", len(keys))
+	}
+	return images
+}
+
 // extractInteractiveCardText extracts readable text from a Feishu interactive card JSON.
 // With raw_card_content, the response wraps the card in {"json_card": "...", ...}.
 // Supports schema 2.0 (body.property.elements with recursive nesting) and
 // legacy format (top-level title + elements).
+//
+// This is the pure parser — improve card format coverage here when parse quality
+// is insufficient. Call sites should go through resolveInteractiveCardText.
 func extractInteractiveCardText(content string) string {
+	if strings.TrimSpace(content) == "" {
+		return interactiveCardPlaceholder
+	}
 	// Try raw_card_content format: {"json_card": "<escaped JSON>", ...}
 	var wrapper struct {
 		JsonCard string `json:"json_card"`
@@ -2205,10 +2511,15 @@ func extractInteractiveCardText(content string) string {
 
 	var card map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(cardJSON), &card); err != nil {
-		return "[interactive card]"
+		return interactiveCardPlaceholder
 	}
 
 	var parts []string
+
+	// Header title first (schema 2.0 card_header or legacy header/title).
+	if title := extractCardHeaderTitle(card); title != "" {
+		parts = append(parts, title)
+	}
 
 	// Schema 2.0: body may use property.elements (standard) or direct elements (simplified).
 	if raw, ok := card["body"]; ok {
@@ -2220,7 +2531,7 @@ func extractInteractiveCardText(content string) string {
 			} `json:"property"`
 		}
 		if json.Unmarshal(raw, &body) == nil {
-			if body.Tag == "body" && len(body.Property.Elements) > 0 {
+			if len(body.Property.Elements) > 0 {
 				extractCardElements(body.Property.Elements, &parts)
 			} else if len(body.Elements) > 0 {
 				extractCardElements(body.Elements, &parts)
@@ -2228,26 +2539,9 @@ func extractInteractiveCardText(content string) string {
 		}
 	}
 
-	// Legacy: direct title string + flat/nested elements.
-	if len(parts) == 0 {
-		if raw, ok := card["header"]; ok {
-			var header struct {
-				Title struct {
-					Content string `json:"content"`
-				} `json:"title"`
-			}
-			if json.Unmarshal(raw, &header) == nil && header.Title.Content != "" {
-				parts = append(parts, header.Title.Content)
-			}
-		}
-		if len(parts) == 0 {
-			if raw, ok := card["title"]; ok {
-				var title string
-				if json.Unmarshal(raw, &title) == nil && title != "" {
-					parts = append(parts, title)
-				}
-			}
-		}
+	// Legacy: top-level flat/nested elements (when body produced nothing beyond title).
+	bodyPartsStart := len(parts)
+	if bodyPartsStart <= 1 { // only title or empty — try legacy elements
 		var elements []json.RawMessage
 		if raw, ok := card["elements"]; ok {
 			var nested [][]json.RawMessage
@@ -2271,9 +2565,47 @@ func extractInteractiveCardText(content string) string {
 	}
 
 	if len(parts) == 0 {
-		return "[interactive card]"
+		return interactiveCardPlaceholder
 	}
 	return strings.Join(parts, "\n")
+}
+
+// extractCardHeaderTitle pulls the card title from schema 2.0 card_header or legacy header/title.
+func extractCardHeaderTitle(card map[string]json.RawMessage) string {
+	if raw, ok := card["header"]; ok {
+		// Schema 2.0: header.property.title.property.content
+		var h20 struct {
+			Property struct {
+				Title struct {
+					Property struct {
+						Content string `json:"content"`
+					} `json:"property"`
+					Content string `json:"content"`
+				} `json:"title"`
+			} `json:"property"`
+			Title struct {
+				Content string `json:"content"`
+			} `json:"title"`
+		}
+		if json.Unmarshal(raw, &h20) == nil {
+			if t := strings.TrimSpace(h20.Property.Title.Property.Content); t != "" {
+				return t
+			}
+			if t := strings.TrimSpace(h20.Property.Title.Content); t != "" {
+				return t
+			}
+			if t := strings.TrimSpace(h20.Title.Content); t != "" {
+				return t
+			}
+		}
+	}
+	if raw, ok := card["title"]; ok {
+		var title string
+		if json.Unmarshal(raw, &title) == nil {
+			return strings.TrimSpace(title)
+		}
+	}
+	return ""
 }
 
 // extractCardElements recursively extracts text from schema 2.0 card elements.
@@ -2285,21 +2617,63 @@ func extractCardElements(elements []json.RawMessage, parts *[]string) {
 			Tag      string `json:"tag"`
 			Content  string `json:"content"`
 			Property struct {
-				Content   string            `json:"content"`
-				Contents  json.RawMessage   `json:"contents"`
-				Language  string            `json:"language"`
-				Elements  []json.RawMessage `json:"elements"`
-				Text      json.RawMessage   `json:"text"`
-				Items     json.RawMessage   `json:"items"`
-				Columns   json.RawMessage   `json:"columns"`
-				Rows      json.RawMessage   `json:"rows"`
-				Behaviors json.RawMessage   `json:"behaviors"`
+				Content      string            `json:"content"`
+				Contents     json.RawMessage   `json:"contents"`
+				Language     string            `json:"language"`
+				Elements     []json.RawMessage `json:"elements"`
+				I18nElements json.RawMessage   `json:"i18nElements"`
+				Text         json.RawMessage   `json:"text"`
+				Items        json.RawMessage   `json:"items"`
+				Columns      json.RawMessage   `json:"columns"`
+				Rows         json.RawMessage   `json:"rows"`
+				Behaviors    json.RawMessage   `json:"behaviors"`
+				URL          json.RawMessage   `json:"url"`
+				UserID       string            `json:"userID"`
+				UserId       string            `json:"user_id"`
 			} `json:"property"`
 		}
 		if json.Unmarshal(raw, &elem) != nil {
 			continue
 		}
 		switch elem.Tag {
+		case "plain_text", "text":
+			if c := strings.TrimSpace(elem.Property.Content); c != "" {
+				*parts = append(*parts, c)
+			} else if c := strings.TrimSpace(elem.Content); c != "" {
+				*parts = append(*parts, c)
+			}
+		case "at":
+			// Mention token; real name is usually in event mentions, keep a marker.
+			*parts = append(*parts, "@user")
+		case "link", "a":
+			label := strings.TrimSpace(elem.Property.Content)
+			if label == "" {
+				label = strings.TrimSpace(elem.Content)
+			}
+			href := ""
+			if len(elem.Property.URL) > 0 {
+				var urlObj struct {
+					URL string `json:"url"`
+				}
+				if json.Unmarshal(elem.Property.URL, &urlObj) == nil {
+					href = urlObj.URL
+				}
+				if href == "" {
+					var s string
+					if json.Unmarshal(elem.Property.URL, &s) == nil {
+						href = s
+					}
+				}
+			}
+			if label != "" && href != "" {
+				*parts = append(*parts, fmt.Sprintf("[%s](%s)", label, href))
+			} else if label != "" {
+				*parts = append(*parts, label)
+			} else if href != "" {
+				*parts = append(*parts, href)
+			}
+		case "img", "image":
+			*parts = append(*parts, "[image]")
 		case "button":
 			// Extract button label text and open_url from behaviors.
 			label := elem.Property.Content
@@ -2390,6 +2764,31 @@ func extractCardElements(elements []json.RawMessage, parts *[]string) {
 		}
 		if len(elem.Property.Elements) > 0 {
 			extractCardElements(elem.Property.Elements, parts)
+		}
+		// Workflow / share cards often put body text only under i18nElements.
+		if len(elem.Property.I18nElements) > 0 {
+			extractCardI18nElements(elem.Property.I18nElements, parts)
+		}
+	}
+}
+
+// extractCardI18nElements picks a preferred locale (zh_cn → en_us → first) and
+// recurses into its element list.
+func extractCardI18nElements(raw json.RawMessage, parts *[]string) {
+	var locales map[string][]json.RawMessage
+	if json.Unmarshal(raw, &locales) != nil || len(locales) == 0 {
+		return
+	}
+	for _, key := range []string{"zh_cn", "zh_hk", "zh_tw", "en_us", "ja_jp"} {
+		if els, ok := locales[key]; ok && len(els) > 0 {
+			extractCardElements(els, parts)
+			return
+		}
+	}
+	for _, els := range locales {
+		if len(els) > 0 {
+			extractCardElements(els, parts)
+			return
 		}
 	}
 }
@@ -2625,6 +3024,17 @@ func (p *Platform) formatMergeForwardTree(parentID string, childrenMap map[strin
 		case "merge_forward":
 			sb.WriteString(fmt.Sprintf("%s[%s] %s: [forwarded messages]\n", indent, ts, senderName))
 			p.formatMergeForwardTree(msgID, childrenMap, nameMap, sb, images, files, depth+1)
+
+		case "interactive":
+			cardText, cardImages := p.resolveInteractiveCard(msgID, content)
+			if cardText == "" {
+				cardText = interactiveCardPlaceholder
+			}
+			*images = append(*images, cardImages...)
+			sb.WriteString(fmt.Sprintf("%s[%s] %s:\n", indent, ts, senderName))
+			for _, line := range strings.Split(cardText, "\n") {
+				sb.WriteString(fmt.Sprintf("%s    %s\n", indent, line))
+			}
 
 		default:
 			sb.WriteString(fmt.Sprintf("%s[%s] %s: [%s message]\n", indent, ts, senderName, msgType))
@@ -3305,9 +3715,16 @@ func isAttachmentMsgType(msgType string) bool {
 
 // markThreadSessionActive records that a thread sessionKey has been engaged
 // by an @bot message, enabling attachment-only follow-ups inside the thread.
-// No-op when thread isolation is disabled or sessionKey is not a thread key.
+// No-op when this chat should not use thread isolation or sessionKey is not a thread key.
 func (p *Platform) markThreadSessionActive(sessionKey string) {
-	if !p.threadIsolation || !isThreadSessionKey(sessionKey) {
+	p.markThreadSessionActiveForContext(sessionKey, false)
+}
+
+func (p *Platform) markThreadSessionActiveForContext(sessionKey string, nativeThreadMsg bool) {
+	if !nativeThreadMsg && !p.shouldTreatSessionAsThread(sessionKey) {
+		return
+	}
+	if !isThreadSessionKey(sessionKey) {
 		return
 	}
 	p.activeThreadSessions.Store(sessionKey, time.Now())
@@ -3316,10 +3733,25 @@ func (p *Platform) markThreadSessionActive(sessionKey string) {
 // isActiveThreadSession reports whether the given sessionKey corresponds to a
 // thread that has previously been engaged by an @bot message.
 func (p *Platform) isActiveThreadSession(sessionKey string) bool {
-	if !p.threadIsolation || !isThreadSessionKey(sessionKey) {
+	if !p.shouldTreatSessionAsThread(sessionKey) && !p.isNativeThreadSession(sessionKey) {
 		return false
 	}
 	_, ok := p.activeThreadSessions.Load(sessionKey)
+	return ok
+}
+
+func (p *Platform) markNativeThreadSession(sessionKey string, nativeThreadMsg bool) {
+	if !nativeThreadMsg || !isThreadSessionKey(sessionKey) {
+		return
+	}
+	p.nativeThreadSessions.Store(sessionKey, time.Now())
+}
+
+func (p *Platform) isNativeThreadSession(sessionKey string) bool {
+	if !isThreadSessionKey(sessionKey) {
+		return false
+	}
+	_, ok := p.nativeThreadSessions.Load(sessionKey)
 	return ok
 }
 
@@ -3348,7 +3780,7 @@ func stripMentions(text string, mentions []*larkim.MentionEvent, botOpenID strin
 // TODO: Session-key derivation and reply-thread behavior are split across multiple code paths here.
 // Should revisit thread/root handling without changing thread_isolation=false behavior.
 func (p *Platform) makeSessionKey(msg *larkim.EventMessage, chatID, userID string) string {
-	if p.threadIsolation && msg != nil && stringValue(msg.ChatType) == "group" {
+	if msg != nil && stringValue(msg.ChatType) == "group" && p.shouldUseThreadIsolationForMessage(msg, chatID) {
 		rootID := stringValue(msg.RootId)
 		if rootID == "" {
 			rootID = stringValue(msg.MessageId)
@@ -3361,6 +3793,49 @@ func (p *Platform) makeSessionKey(msg *larkim.EventMessage, chatID, userID strin
 		return fmt.Sprintf("%s:%s", p.tag(), chatID)
 	}
 	return fmt.Sprintf("%s:%s:%s", p.tag(), chatID, userID)
+}
+
+func (p *Platform) shouldUseThreadIsolationForMessage(msg *larkim.EventMessage, chatID string) bool {
+	if msg == nil || stringValue(msg.ChatType) != "group" {
+		return false
+	}
+	if isNativeThreadMessage(msg) {
+		return true
+	}
+	return p.shouldUseThreadIsolationForChat(chatID)
+}
+
+func isNativeThreadMessage(msg *larkim.EventMessage) bool {
+	if msg == nil {
+		return false
+	}
+	return stringValue(msg.ThreadId) != "" || stringValue(msg.RootId) != ""
+}
+
+func (p *Platform) shouldUseThreadIsolationForChat(chatID string) bool {
+	if p.threadIsolation {
+		return !configuredListContains(p.threadIsolationBlackGroup, chatID)
+	}
+	return configuredListContains(p.threadIsolationWhiteGroup, chatID)
+}
+
+func configuredListContains(list, value string) bool {
+	return strings.TrimSpace(list) != "" && core.AllowList(list, value)
+}
+
+func (p *Platform) shouldTreatSessionAsThread(sessionKey string) bool {
+	if !isThreadSessionKey(sessionKey) {
+		return false
+	}
+	chatID, ok := chatIDFromSessionKey(sessionKey)
+	if !ok {
+		return false
+	}
+	return p.shouldUseThreadIsolationForChat(chatID)
+}
+
+func (p *Platform) shouldUseThreadContext(sessionKey string) bool {
+	return p.isNativeThreadSession(sessionKey) || p.shouldTreatSessionAsThread(sessionKey)
 }
 
 func (p *Platform) sessionKeyFromCardAction(chatID, userID string, value map[string]any) string {
@@ -3379,7 +3854,7 @@ func (p *Platform) shouldReplyInThread(rc replyContext) bool {
 	if rc.messageID == "" {
 		return false
 	}
-	return p.threadIsolation && isThreadSessionKey(rc.sessionKey)
+	return rc.nativeThreadMsg || p.shouldUseThreadContext(rc.sessionKey)
 }
 
 // shouldUseThreadOrReplyAPI is true when we should call Im.Message.Reply (optionally with ReplyInThread).
@@ -3657,6 +4132,14 @@ func isThreadSessionKey(sessionKey string) bool {
 	}
 	_, ok := parseThreadRootID(parts[2])
 	return ok
+}
+
+func chatIDFromSessionKey(sessionKey string) (string, bool) {
+	parts := strings.SplitN(sessionKey, ":", 3)
+	if len(parts) < 2 || parts[1] == "" {
+		return "", false
+	}
+	return parts[1], true
 }
 
 // feishuPreviewHandle stores the message ID for an editable preview message.
