@@ -255,18 +255,31 @@ type SessionIDValidator interface {
 	ValidateSessionID(ctx context.Context, sessionID string) bool
 }
 
+// MessageAcker is an optional interface for platforms that can acknowledge a
+// user message immediately (before agent StartSession / resume). The engine
+// calls AckMessage before StartSession so users see feedback during cold
+// resume. The returned stop clears the ack indicator; platforms that use a
+// single replaceable reaction may no-op stop after StartTyping has already
+// replaced the ack stage.
+type MessageAcker interface {
+	AckMessage(ctx context.Context, replyCtx any) (stop func())
+}
+
 // TypingIndicator is an optional interface for platforms that can show a
 // "processing" indicator (typing bubble, emoji reaction, etc.) while the
-// agent is working. StartTyping is called when processing begins and returns
-// a stop function that the caller must invoke when processing ends.
+// agent is working. StartTyping is called after the agent session is ready
+// (StartSession / resume succeeded) and returns a stop function that the
+// caller must invoke when processing ends (cancel/error) or before a done
+// indicator is applied.
 type TypingIndicator interface {
 	StartTyping(ctx context.Context, replyCtx any) (stop func())
 }
 
 // TypingIndicatorDone is an optional interface for platforms that can show a
-// "done" reaction after processing completes. The engine calls AddDoneReaction
-// when the agent finishes a multi-round turn in quiet mode, so the user gets
-// a push notification (e.g. Feishu card edits don't trigger pushes).
+// "done" reaction after processing completes successfully. The engine calls
+// AddDoneReaction after stopping the typing indicator on a normal
+// (non-silent) turn, so the user gets a completion signal (e.g. Feishu card
+// edits don't trigger pushes). Cancel / error paths must not call this.
 type TypingIndicatorDone interface {
 	AddDoneReaction(replyCtx any)
 }

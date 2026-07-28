@@ -3156,6 +3156,11 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 		"user", msg.UserName,
 		"queue_depth", queueDepth,
 	)
+	// Ack immediately so the user sees "received" while waiting in queue.
+	// StartTyping later replaces this with the processing indicator.
+	if acker, ok := p.(MessageAcker); ok {
+		_ = acker.AckMessage(e.ctx, msg.ReplyCtx)
+	}
 	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
 	return true
 }
@@ -3661,6 +3666,21 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// on the turn completing without a process crash).
 	sessions.Save()
 
+	// Stage-1 ack before StartSession/resume so users get immediate feedback
+	// during cold session load (e.g. Feishu "Get" reaction). stopStage is
+	// replaced by StartTyping after the session is ready (Get → OnIt).
+	var stopStage func()
+	if acker, ok := p.(MessageAcker); ok {
+		stopStage = acker.AckMessage(e.ctx, msg.ReplyCtx)
+	}
+	defer func() {
+		// Clear ack/typing if ownership was NOT transferred to
+		// processInteractiveEvents (early return before that call).
+		if stopStage != nil {
+			stopStage()
+		}
+	}()
+
 	// Use the agent override when available (multi-workspace mode)
 	var agentOverride Agent
 	if agent != e.agent {
@@ -3720,12 +3740,19 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		}
 	}
 
-	// Start typing indicator if platform supports it.
-	// Ownership is transferred to processInteractiveEvents which manages
-	// stopping/restarting it across queued message turns.
+	// Stage-2 processing indicator after session is ready (StartSession/resume).
+	// Platforms that implement replaceable reactions (e.g. Feishu) upgrade
+	// the ack stage (Get → OnIt). Ownership transfers to processInteractiveEvents.
 	var stopTyping func()
 	if ti, ok := p.(TypingIndicator); ok {
 		stopTyping = ti.StartTyping(e.ctx, msg.ReplyCtx)
+		// StartTyping owns the reaction lifecycle from here; drop ack stop
+		// so defer does not clear the OnIt stage that just replaced Get.
+		stopStage = nil
+	} else {
+		// No typing indicator: keep ack stop until this function returns.
+		stopTyping = stopStage
+		stopStage = nil
 	}
 	defer func() {
 		// Stop typing if ownership was NOT transferred to processInteractiveEvents

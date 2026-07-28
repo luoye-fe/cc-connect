@@ -113,16 +113,21 @@ type replyContext struct {
 }
 
 type Platform struct {
-	mu                         sync.RWMutex
-	platformName               string
-	domain                     string
-	appID                      string
-	appSecret                  string
-	progressStyle              string
-	useInteractiveCard         bool
-	self                       core.Platform
-	reactionEmoji              string
-	doneEmoji                  string
+	mu                 sync.RWMutex
+	platformName       string
+	domain             string
+	appID              string
+	appSecret          string
+	progressStyle      string
+	useInteractiveCard bool
+	self               core.Platform
+	ackEmoji           string // stage-1: message received (default Get)
+	reactionEmoji      string // stage-2: session ready / processing (default OnIt)
+	doneEmoji          string // stage-3: turn completed (default Done)
+	// activeReactions tracks the current stage reaction per user message so
+	// Get → OnIt → Done can replace (not stack) and cancel can clear.
+	reactionMu                 sync.Mutex
+	activeReactions            map[string]msgReaction // messageID → current stage reaction
 	allowFrom                  string
 	allowChat                  string
 	groupOnly                  bool
@@ -286,15 +291,29 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 			domain = v
 		}
 	}
+	// Stage reactions (single-track replace, not stacked):
+	//   ack_emoji      → message received (before StartSession/resume)
+	//   reaction_emoji → session ready / processing
+	//   done_emoji     → turn completed successfully
+	ackEmoji, _ := opts["ack_emoji"].(string)
+	if ackEmoji == "" {
+		ackEmoji = "Get"
+	}
+	if v, ok := opts["ack_emoji"].(string); ok && strings.EqualFold(strings.TrimSpace(v), "none") {
+		ackEmoji = ""
+	}
 	reactionEmoji, _ := opts["reaction_emoji"].(string)
 	if reactionEmoji == "" {
 		reactionEmoji = "OnIt"
 	}
-	if v, ok := opts["reaction_emoji"].(string); ok && v == "none" {
+	if v, ok := opts["reaction_emoji"].(string); ok && strings.EqualFold(strings.TrimSpace(v), "none") {
 		reactionEmoji = ""
 	}
 	doneEmoji, _ := opts["done_emoji"].(string)
-	if doneEmoji == "none" {
+	if doneEmoji == "" {
+		doneEmoji = "Done"
+	}
+	if v, ok := opts["done_emoji"].(string); ok && strings.EqualFold(strings.TrimSpace(v), "none") {
 		doneEmoji = ""
 	}
 	allowFrom, _ := opts["allow_from"].(string)
@@ -392,8 +411,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		appSecret:                  appSecret,
 		progressStyle:              progressStyle,
 		useInteractiveCard:         useInteractiveCard,
+		ackEmoji:                   ackEmoji,
 		reactionEmoji:              reactionEmoji,
 		doneEmoji:                  doneEmoji,
+		activeReactions:            make(map[string]msgReaction),
 		allowFrom:                  allowFrom,
 		allowChat:                  allowChat,
 		groupOnly:                  groupOnly,
@@ -889,12 +910,14 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 	return nil, nil
 }
 
-func (p *Platform) addReaction(messageID string) string {
-	return p.addReactionWithEmoji(messageID, p.reactionEmoji)
+// msgReaction is the current stage reaction on a user message.
+type msgReaction struct {
+	id    string
+	emoji string
 }
 
 func (p *Platform) addReactionWithEmoji(messageID, emojiType string) string {
-	if emojiType == "" {
+	if emojiType == "" || messageID == "" {
 		return ""
 	}
 	resp, err := p.client.Im.MessageReaction.Create(context.Background(),
@@ -905,11 +928,11 @@ func (p *Platform) addReactionWithEmoji(messageID, emojiType string) string {
 				Build()).
 			Build())
 	if err != nil {
-		slog.Debug(p.tag()+": add reaction failed", "error", err)
+		slog.Warn(p.tag()+": add reaction failed", "emoji", emojiType, "message_id", messageID, "error", err)
 		return ""
 	}
 	if !resp.Success() {
-		slog.Debug(p.tag()+": add reaction failed", "code", resp.Code, "msg", resp.Msg)
+		slog.Warn(p.tag()+": add reaction failed", "emoji", emojiType, "message_id", messageID, "code", resp.Code, "msg", resp.Msg)
 		return ""
 	}
 	if resp.Data != nil && resp.Data.ReactionId != nil {
@@ -928,29 +951,110 @@ func (p *Platform) removeReaction(messageID, reactionID string) {
 			ReactionId(reactionID).
 			Build())
 	if err != nil {
-		slog.Debug(p.tag()+": remove reaction failed", "error", err)
+		slog.Warn(p.tag()+": remove reaction failed", "message_id", messageID, "error", err)
 		return
 	}
 	if !resp.Success() {
-		slog.Debug(p.tag()+": remove reaction failed", "code", resp.Code, "msg", resp.Msg)
+		slog.Warn(p.tag()+": remove reaction failed", "message_id", messageID, "code", resp.Code, "msg", resp.Msg)
 	}
 }
 
-// StartTyping adds an emoji reaction to the user's message and returns a stop
-// function that removes the reaction when processing is complete.
+// replaceReaction atomically swaps the stage reaction on a message.
+// empty emoji clears the current stage reaction (cancel / before Done).
+// Non-empty emoji removes the previous stage (if any) then adds the new one.
+// Done is left on the message: callers must not clear it after success.
+func (p *Platform) replaceReaction(messageID, emoji string) {
+	if messageID == "" {
+		return
+	}
+
+	p.reactionMu.Lock()
+	prev, hadPrev := p.activeReactions[messageID]
+	if hadPrev {
+		delete(p.activeReactions, messageID)
+	}
+	p.reactionMu.Unlock()
+
+	if hadPrev && prev.id != "" {
+		p.removeReaction(messageID, prev.id)
+	}
+	// Same emoji already present with empty id (failed add) — still try re-add.
+	if emoji == "" {
+		return
+	}
+	// Skip remove+add no-op only when the previous emoji matches and still tracked
+	// with a valid id — already deleted from map above, so always re-add when emoji set.
+
+	id := p.addReactionWithEmoji(messageID, emoji)
+	if id == "" && emoji != p.doneEmoji {
+		// Failed to attach processing-stage reaction; leave untracked.
+		return
+	}
+	// Track processing stages so later replace/clear can remove them.
+	// Done is terminal: track only so a subsequent replace can clear it if needed,
+	// but engine will not clear after success.
+	p.reactionMu.Lock()
+	if p.activeReactions == nil {
+		p.activeReactions = make(map[string]msgReaction)
+	}
+	// Done stays visible; still record so a late clear (if any) is consistent.
+	p.activeReactions[messageID] = msgReaction{id: id, emoji: emoji}
+	p.reactionMu.Unlock()
+}
+
+// clearReaction removes the current stage reaction without adding a new one.
+func (p *Platform) clearReaction(messageID string) {
+	p.replaceReaction(messageID, "")
+}
+
+// AckMessage adds the stage-1 "received" reaction (default Get) before
+// StartSession/resume. stop clears it only if it is still the ack stage
+// (StartTyping will have replaced Get with OnIt and stop becomes a no-op
+// for the ack emoji).
+func (p *Platform) AckMessage(ctx context.Context, rctx any) (stop func()) {
+	rc, ok := rctx.(replyContext)
+	if !ok || rc.messageID == "" || p.ackEmoji == "" {
+		return func() {}
+	}
+	p.replaceReaction(rc.messageID, p.ackEmoji)
+	return func() {
+		p.reactionMu.Lock()
+		cur, ok := p.activeReactions[rc.messageID]
+		p.reactionMu.Unlock()
+		if !ok || cur.emoji != p.ackEmoji {
+			return // already upgraded to OnIt/Done or cleared
+		}
+		p.clearReaction(rc.messageID)
+	}
+}
+
+// StartTyping replaces the ack reaction with the processing reaction
+// (default OnIt) after the agent session is ready. stop clears the
+// processing reaction (cancel/error, or immediately before Done).
 func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	rc, ok := rctx.(replyContext)
 	if !ok || rc.messageID == "" {
 		return func() {}
 	}
-	reactionID := p.addReaction(rc.messageID)
+	if p.reactionEmoji == "" {
+		// Processing indicator disabled: clear ack so it does not stick.
+		p.clearReaction(rc.messageID)
+		return func() {}
+	}
+	p.replaceReaction(rc.messageID, p.reactionEmoji)
 	return func() {
-		go p.removeReaction(rc.messageID, reactionID)
+		p.reactionMu.Lock()
+		cur, ok := p.activeReactions[rc.messageID]
+		p.reactionMu.Unlock()
+		if !ok || cur.emoji != p.reactionEmoji {
+			return // already Done or cleared
+		}
+		p.clearReaction(rc.messageID)
 	}
 }
 
-// AddDoneReaction adds a "done" emoji reaction so the user gets a push
-// notification when the agent finishes a multi-round turn in quiet mode.
+// AddDoneReaction replaces the processing reaction with the done reaction
+// (default Done). Call only on successful turn completion after stopTyping.
 func (p *Platform) AddDoneReaction(rctx any) {
 	if p.doneEmoji == "" {
 		return
@@ -959,7 +1063,7 @@ func (p *Platform) AddDoneReaction(rctx any) {
 	if !ok || rc.messageID == "" {
 		return
 	}
-	go p.addReactionWithEmoji(rc.messageID, p.doneEmoji)
+	p.replaceReaction(rc.messageID, p.doneEmoji)
 }
 
 const recalledMessageTTL = 10 * time.Minute
